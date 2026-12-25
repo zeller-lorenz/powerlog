@@ -1,3 +1,16 @@
-# Link the C runtime statically so powerlog.exe is one self-contained file.
+# crt-static: link the C runtime into powerlog.exe, so it is one self-contained file.
+# DEPENDENTLOADFLAG 0x800: load DLLs only from System32, never from the folder of the EXE. It is
+# run as administrator from the download folder, where anyone could have placed a DLL.
+# DELAYLOAD: that flag does not cover what these DLLs load in turn (sspicli.dll was found that way).
+# They are loaded on first use, after main() has restricted the search for the whole process.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+    "-C", "link-arg=/DELAYLOAD:tdh.dll",
+    "-C", "link-arg=/DELAYLOAD:wtsapi32.dll",
+    "-C", "link-arg=/DELAYLOAD:hid.dll",
+    "-C", "link-arg=/DELAYLOAD:wevtapi.dll",
+    "-C", "link-arg=/DELAYLOAD:powrprof.dll",
+    "-C", "link-arg=delayimp.lib",
+]

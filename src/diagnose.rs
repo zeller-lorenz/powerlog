@@ -46,35 +46,35 @@ fn beep(hz: u32) {
 
 /// Step 1, read-only: devices, current setting and event manifest.
 fn show_inventory(out: &mut Out) -> (Vec<hid::Device>, inventory::Setting, Vec<etw::EventDef>) {
-    out.line(format!("PowerLog Diagnose, {}", fmt_time(now())));
+    out.line(format!("PowerLog diagnose, {}", fmt_time(now())));
 
-    out.line("\n1. Button-Geräte auf diesem PC");
+    out.line("\n1. Button devices on this PC");
     let found = inventory::buttons();
     if found.is_empty() {
-        out.line("   keine gefunden");
+        out.line("   none found");
     }
     for b in &found {
         out.line(format!("   {:<30} {}  [{}]", b.kind, b.name, b.instance));
     }
     let devs = hid::devices();
-    out.line(format!("   Abhörbar als HID System Control (0x01/0x80): {}", devs.len()));
+    out.line(format!("   Can be listened to as HID System Control (0x01/0x80): {}", devs.len()));
     for d in &devs {
         out.line(format!("     {}", d.label));
     }
 
     let set = inventory::power_button_setting();
-    out.line("\n   Einstellung \"Beim Drücken des Netzschalters\"");
-    out.line(format!("     Netzbetrieb: {}", inventory::action_name(set.ac)));
-    out.line(format!("     Akkubetrieb: {}", inventory::action_name(set.dc)));
+    out.line("\n   Setting \"When I press the power button\"");
+    out.line(format!("     Plugged in:   {}", inventory::action_name(set.ac)));
+    out.line(format!("     On battery:   {}", inventory::action_name(set.dc)));
     if set.policy.is_some() {
-        out.line(format!("     Gruppenrichtlinie: {}", inventory::action_name(set.policy)));
+        out.line(format!("     Group policy: {}", inventory::action_name(set.policy)));
     }
 
-    out.line("\n   Manifest von Microsoft-Windows-Kernel-Power auf diesem PC");
+    out.line("\n   Manifest of Microsoft-Windows-Kernel-Power on this PC");
     let manifest = match etw::manifest() {
         Ok(m) => m,
         Err(e) => {
-            out.line(format!("     nicht lesbar: {e}"));
+            out.line(format!("     not readable: {e}"));
             Vec::new()
         }
     };
@@ -89,7 +89,7 @@ pub fn screenshot(path: &Path) -> i32 {
     match crate::picture::save(&out.0, path) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("Bild lässt sich nicht speichern: {e}");
+            eprintln!("Cannot save the picture: {e}");
             1
         }
     }
@@ -104,53 +104,59 @@ pub fn run(list_only: bool, out_dir: Option<PathBuf>) -> i32 {
     }
     let action = set.active();
     if action.is_some_and(|a| a != 0) {
-        println!("\nSTOPP: Ein Druck auf den Power-Button bewirkt gerade \"{}\".", inventory::action_name(action));
-        println!("Schon der erste Testdruck würde das auslösen, deshalb startet der Test so nicht.");
-        println!("Dieses Programm ändert die Einstellung nicht. So stellst du sie selbst um:");
-        println!("  1. Windows-Taste + R, \"control powercfg.cpl\" eingeben, Enter.");
-        println!("  2. Links \"Auswählen, was beim Drücken des Netzschalters geschehen soll\".");
-        println!("  3. Beim Netzschalter \"Nichts unternehmen\" wählen und speichern.");
-        println!("Danach den Befehl erneut starten.");
+        println!("\nSTOP: Pressing the power button currently does this: \"{}\".", inventory::action_name(action));
+        println!("The first test press would trigger it, so the test does not start.");
+        println!("This program does not change the setting. To change it yourself:");
+        println!("  1. Press Windows key + R, type \"control powercfg.cpl\", press Enter.");
+        println!("  2. On the left: \"Choose what the power buttons do\".");
+        println!("  3. Set the power button to \"Do nothing\" and save.");
+        println!("Then run the command again.");
         return 3;
     }
     if !is_elevated() {
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-        println!("\nDas Mithören braucht Administratorrechte. So geht es weiter:");
-        println!("  1. Rechtsklick auf Start, \"Terminal (Administrator)\" wählen.");
-        println!("  2. Diese Zeile einfügen und Enter drücken:\n");
+        println!("\nListening needs administrator rights. To continue:");
+        println!("  1. Right-click Start and choose \"Terminal (Admin)\".");
+        println!("  2. Paste this line and press Enter:\n");
         println!("     & \"{exe}\" diagnose\n");
         return 5;
     }
 
     catch_ctrl_c();
     let _console = NoQuickEdit::new();
-    println!("\n2. Test vorbereiten");
-    println!("   Dauer: etwa 6 Minuten. Abbrechen jederzeit mit Strg+C.");
-    println!("   Offene Arbeit vorher speichern.");
-    println!("   Den Power-Button immer nur KURZ antippen. Etwa 4 Sekunden Halten schaltet den PC hart aus.");
+    println!("\n2. Prepare the test");
+    println!("   Takes about 6 minutes. Cancel at any time with Ctrl+C.");
+    println!("   Save open work first.");
+    println!("   Only TAP the power button. Holding it for about 4 seconds cuts the power.");
     if action.is_none() {
-        println!("\n   ACHTUNG: Die Einstellung des Netzschalters ist nicht lesbar.");
-        println!("   Steht sie nicht auf \"Nichts unternehmen\", kann der erste Druck den PC");
-        println!("   schlafen legen oder herunterfahren. Bitte vorher in den Energieoptionen prüfen.");
-        match ask("   Trotzdem starten? Dann \"ja\" eintippen: ") {
-            Some(s) if s.eq_ignore_ascii_case("ja") => {}
+        println!("\n   WARNING: The power button setting is not readable.");
+        println!("   Unless it is \"Do nothing\", the first press can put the PC to sleep");
+        println!("   or shut it down. Please check it in the power options first.");
+        match ask("   Start anyway? Then type \"yes\": ") {
+            Some(s) if s.eq_ignore_ascii_case("yes") => {}
             _ => {
-                println!("   Nicht gestartet.");
+                println!("   Not started.");
                 return 1;
             }
         }
     }
 
-    let dir = out_dir.unwrap_or_else(|| {
-        let base = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
-        PathBuf::from(base).join("PowerLog").join(format!("diagnose-{}", stamp_for_name(now())))
-    });
+    let dir = match out_dir {
+        Some(d) => d,
+        None => match crate::service::secure_data_dir() {
+            Ok(d) => d.join(format!("diagnose-{}", stamp_for_name(now()))),
+            Err(e) => {
+                println!("   {e}");
+                return 1;
+            }
+        },
+    };
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        println!("   Ordner {} lässt sich nicht anlegen: {e}", dir.display());
+        println!("   Cannot create folder {}: {e}", dir.display());
         return 1;
     }
     if let Err(e) = std::fs::write(dir.join("manifest.txt"), manifest_text(&manifest)) {
-        println!("   manifest.txt lässt sich nicht schreiben: {e}");
+        println!("   Cannot write manifest.txt: {e}");
         return 1;
     }
     let code = listen_and_test(&mut out, &devs, &dir);
@@ -163,7 +169,7 @@ fn print_manifest(out: &mut Out, m: &[etw::EventDef]) {
         let hit = |s: &str| s.to_lowercase().contains("button");
         hit(&e.task) || hit(&e.message) || e.fields.iter().any(|f| hit(f))
     };
-    out.line(format!("     {} Event-Definitionen", m.len()));
+    out.line(format!("     {} event definitions", m.len()));
     let mut ids: Vec<String> = Vec::new();
     for e in m.iter().filter(button) {
         let s = format!("{} ({})", e.id, e.task);
@@ -172,19 +178,19 @@ fn print_manifest(out: &mut Out, m: &[etw::EventDef]) {
         }
     }
     out.line(format!(
-        "     mit \"Button\" in Name, Text oder Feld: {}",
-        if ids.is_empty() { "keine".into() } else { ids.join(", ") }
+        "     with \"button\" in name, text or field: {}",
+        if ids.is_empty() { "none".into() } else { ids.join(", ") }
     ));
     match m.iter().rev().find(|e| e.id == 528) {
         Some(e) => out.line(format!(
-            "     ID 528: {}, Felder: {}, Kanal: {}",
+            "     ID 528: {}, fields: {}, channel: {}",
             e.task,
             e.fields.join(", "),
             e.channel
         )),
-        None => out.line("     ID 528: auf diesem PC nicht vorhanden"),
+        None => out.line("     ID 528: does not exist on this PC"),
     }
-    out.line("     Welche Meldung zum Taster gehört, zeigt erst der Test.");
+    out.line("     Only the test shows which event belongs to the button.");
 }
 
 fn manifest_text(m: &[etw::EventDef]) -> String {
@@ -216,9 +222,9 @@ impl Test {
     /// Keeps a window open for `d`; `None` when aborted.
     fn window(&mut self, phase: Phase, presses: u32, d: Duration) -> Option<()> {
         let start = now();
-        self.mark(format!("Fenster {phase:?} offen, {presses} erwartet"));
+        self.mark(format!("Window {phase:?} open, {presses} expected"));
         let ok = pause(d);
-        self.mark(format!("Fenster {phase:?} zu"));
+        self.mark(format!("Window {phase:?} closed"));
         if !ok {
             return None; // an unfinished window would count as a missed press
         }
@@ -229,71 +235,71 @@ impl Test {
     fn confirm(&mut self, what: &str, planned: u32) -> Option<()> {
         loop {
             let a = ask(&format!(
-                "   Wie oft hast du dabei wirklich gedrückt? [Enter = {planned}] "
+                "   How often did you really press? [Enter = {planned}] "
             ))?;
             let n = if a.is_empty() { Some(planned) } else { a.parse::<u32>().ok() };
             match n {
                 Some(n) => {
-                    self.mark(format!("{what}: laut Angabe {n} Drücke, geplant {planned}"));
+                    self.mark(format!("{what}: {n} presses reported, {planned} planned"));
                     if n != planned {
-                        self.deviations.push(format!("{what}: {n} statt {planned} Drücke"));
+                        self.deviations.push(format!("{what}: {n} instead of {planned} presses"));
                     }
                     return Some(());
                 }
-                None => println!("   Bitte eine Zahl eingeben."),
+                None => println!("   Please enter a number."),
             }
         }
     }
 
     fn run(&mut self) -> Option<()> {
-        println!("\n   Teil A: {SINGLE_PRESSES} einzelne Drücke");
-        println!("   Alle {} Sekunden kommt ein Ton und eine Zeile. Dann genau einmal kurz drücken.", SINGLE_SLOT.as_secs());
-        ask("   Bereit? Enter drücken, dann Hand an den Power-Button. ")?;
+        println!("\n   Part A: {SINGLE_PRESSES} single presses");
+        println!("   Every {} seconds you get a beep and a line. Then tap exactly once.", SINGLE_SLOT.as_secs());
+        ask("   Ready? Press Enter, then put your hand on the power button. ")?;
         if !pause(Duration::from_secs(4)) {
             return None;
         }
         for i in 1..=SINGLE_PRESSES {
-            println!("     Druck {i:>2} von {SINGLE_PRESSES}: JETZT einmal drücken");
+            println!("     Press {i:>2} of {SINGLE_PRESSES}: tap once NOW");
             beep(880);
             self.window(Phase::Single, 1, SINGLE_SLOT)?;
         }
-        println!("     Fertig, nicht mehr drücken.");
-        self.confirm("Einzelne Drücke", SINGLE_PRESSES)?;
+        println!("     Done, stop pressing.");
+        self.confirm("Single presses", SINGLE_PRESSES)?;
 
-        println!("\n   Teil B: {FAST_PRESSES} schnelle Drücke hintereinander");
-        ask("   Bereit? Enter drücken, dann Hand an den Power-Button. ")?;
+        println!("\n   Part B: {FAST_PRESSES} fast presses in a row");
+        ask("   Ready? Press Enter, then put your hand on the power button. ")?;
         if !pause(Duration::from_secs(4)) {
             return None;
         }
-        println!("     JETZT {FAST_PRESSES}-mal schnell hintereinander drücken, danach warten");
+        println!("     Tap {FAST_PRESSES} times quickly NOW, then wait");
         beep(880);
         self.window(Phase::Fast, FAST_PRESSES, FAST_SLOT)?;
-        println!("     Fertig, nicht mehr drücken.");
-        self.confirm("Schnelle Drücke", FAST_PRESSES)?;
+        println!("     Done, stop pressing.");
+        self.confirm("Fast presses", FAST_PRESSES)?;
 
-        println!("\n   Teil C: {LOCKED_PRESSES} Drücke bei gesperrtem Bildschirm");
-        println!("     1. Mit Windows-Taste + L sperren.");
-        println!("     2. Auf den Ton warten (ohne Lautsprecher: 5 Sekunden zählen).");
-        println!("     3. {LOCKED_PRESSES}-mal kurz drücken, jeweils etwa 3 Sekunden Abstand.");
-        println!("     4. Noch 5 Sekunden warten, dann wieder entsperren.");
+        println!("\n   Part C: {LOCKED_PRESSES} presses while the screen is locked");
+        println!("     1. Lock with Windows key + L.");
+        println!("     2. Wait for the beep (without speakers: count to 5).");
+        println!("     3. Tap {LOCKED_PRESSES} times, about 3 seconds apart.");
+        println!("     4. Wait another 5 seconds, then unlock.");
         self.locked()?;
-        self.confirm("Drücke bei gesperrtem Bildschirm", LOCKED_PRESSES)?;
+        self.confirm("Presses while locked", LOCKED_PRESSES)?;
 
-        println!("\n   Teil D: Gegenprobe, {} Sekunden ohne Druck", QUIET.as_secs());
-        println!("     Power-Button NICHT drücken. Maus und Tastatur ganz normal benutzen.");
-        ask("   Bereit? Enter drücken. ")?;
+        println!("\n   Part D: control, {} seconds without a press", QUIET.as_secs());
+        println!("     Do NOT press the power button. Use mouse and keyboard as usual.");
+        ask("   Ready? Press Enter. ")?;
         self.window(Phase::Quiet, 0, QUIET)?;
         beep(660);
-        self.confirm("Gegenprobe", 0)
+        self.confirm("Control", 0)
     }
 
     fn locked(&mut self) -> Option<()> {
-        println!("     Warte auf das Sperren ...");
+        println!("     Waiting for the lock ...");
         let t = Instant::now();
         while session_locked() != Some(true) {
             if t.elapsed() > LOCK_WAIT {
-                println!("     Kein gesperrter Bildschirm erkannt.");
-                self.deviations.push("Teil C fehlt: Sperren wurde nicht erkannt".into());
+                println!("     No locked screen detected.");
+                self.deviations.push("Part C is missing: locking was not detected".into());
                 return None;
             }
             if !pause(Duration::from_millis(100)) {
@@ -301,7 +307,7 @@ impl Test {
             }
         }
         let start = now();
-        self.mark("Fenster Locked offen: Bildschirm gesperrt");
+        self.mark("Window Locked open: screen locked");
         if !pause(Duration::from_secs(4)) {
             return None;
         }
@@ -309,14 +315,14 @@ impl Test {
         let t = Instant::now();
         while session_locked() != Some(false) {
             if t.elapsed() > LOCKED_MAX {
-                self.deviations.push("Teil C: Entsperren wurde nicht erkannt".into());
+                self.deviations.push("Part C: unlocking was not detected".into());
                 return None;
             }
             if !pause(Duration::from_millis(100)) {
                 return None;
             }
         }
-        self.mark("Fenster Locked zu: Bildschirm entsperrt");
+        self.mark("Window Locked closed: screen unlocked");
         self.windows.push(Window {
             phase: Phase::Locked,
             start,
@@ -335,23 +341,23 @@ struct Loss {
 
 fn listen_and_test(out: &mut Out, devs: &[hid::Device], dir: &Path) -> i32 {
     let (tx, rx) = channel::<Msg>();
-    let raw = dir.join("rohdaten.jsonl");
+    let raw = dir.join("raw.jsonl");
     let raw2 = raw.clone();
     let recorder = std::thread::spawn(move || record::run(rx, &raw2));
 
     let session = match etw::Session::start(&etw::DIAGNOSE, etw_sink(tx.clone())) {
         Ok(s) => s,
         Err(e) => {
-            println!("\n   ETW-Sitzung startet nicht: {e}");
-            println!("   Der Test wurde nicht begonnen.");
+            println!("\n   The ETW session does not start: {e}");
+            println!("   The test was not started.");
             return 1;
         }
     };
     let sys = match syslog::Listener::start(tx.clone()) {
         Ok(s) => s,
         Err(e) => {
-            println!("\n   Ereignisprotokoll \"System\" nicht abhörbar: {e}");
-            println!("   Der Test wurde nicht begonnen.");
+            println!("\n   Cannot listen to the event log \"System\": {e}");
+            println!("   The test was not started.");
             return 1;
         }
     };
@@ -360,25 +366,25 @@ fn listen_and_test(out: &mut Out, devs: &[hid::Device], dir: &Path) -> i32 {
 
     // Windows sends a snapshot of the current state first; it isn't part of the test.
     pause(Duration::from_secs(3));
-    println!("\n   Mithören läuft:");
-    println!("     ETW Kernel-Power: {} Events empfangen", session.seen());
-    println!("     HID System Control: {hid_open} von {} Geräten offen", devs.len());
+    println!("\n   Listening:");
+    println!("     ETW Kernel-Power: {} events received", session.seen());
+    println!("     HID System Control: {hid_open} of {} devices open", devs.len());
     for e in &hid_l.errors {
         println!("       {e}");
     }
-    println!("     Ereignisprotokoll \"System\": abonniert");
+    println!("     Event log \"System\": subscribed");
     if session.seen() == 0 {
-        println!("   Hinweis: ETW hat noch nichts geliefert. Das wird im Ergebnis sichtbar.");
+        println!("   Note: ETW has not delivered anything yet. The result will show that.");
     }
 
     let from = now();
     let mut test = Test { tx: tx.clone(), windows: Vec::new(), deviations: Vec::new() };
-    test.mark("Test beginnt");
+    test.mark("Test starts");
     let finished = test.run().is_some();
     let to = now();
-    test.mark(if finished { "Test beendet" } else { "Test vorzeitig beendet" });
+    test.mark(if finished { "Test finished" } else { "Test cancelled" });
 
-    println!("\n   Zuhörer werden beendet ...");
+    println!("\n   Stopping the listeners ...");
     if finished {
         // Let the event log deliver entries that were written at the very end.
         pause(Duration::from_secs(3));
@@ -392,7 +398,7 @@ fn listen_and_test(out: &mut Out, devs: &[hid::Device], dir: &Path) -> i32 {
     let rec = match recorder.join() {
         Ok(r) => r,
         Err(_) => {
-            println!("   Interner Fehler beim Speichern der Rohdaten. Kein Ergebnis.");
+            println!("   Internal error while saving the raw data. No result.");
             return 1;
         }
     };
@@ -400,7 +406,7 @@ fn listen_and_test(out: &mut Out, devs: &[hid::Device], dir: &Path) -> i32 {
     let etw_loss = match &lost {
         Ok(l) => Loss {
             text: if l.any() {
-                format!("{} Ev./{} Puffer", l.events.max(l.notes as u32), l.buffers)
+                format!("{} ev./{} buffers", l.events.max(l.notes as u32), l.buffers)
             } else {
                 "0".into()
             },
@@ -408,44 +414,43 @@ fn listen_and_test(out: &mut Out, devs: &[hid::Device], dir: &Path) -> i32 {
         },
         Err(e) => {
             out.line(format!("   ETW: {e}"));
-            Loss { text: "unbekannt".into(), clean: false }
+            Loss { text: "unknown".into(), clean: false }
         }
     };
     for e in &hid_errors {
         out.line(format!("   HID: {e}"));
     }
     if let Some(e) = &sys_error {
-        out.line(format!("   Ereignisprotokoll: {e}"));
+        out.line(format!("   Event log: {e}"));
     }
     let hid_loss = if hid_open < devs.len() || !hid_errors.is_empty() {
-        Loss { text: "Lesefehler".into(), clean: false }
+        Loss { text: "read error".into(), clean: false }
     } else {
-        Loss { text: "nicht messbar".into(), clean: true }
+        Loss { text: "not measurable".into(), clean: true }
     };
     let sys_lost = rec.sys_missing + rec.sys_unreadable;
     let sys_loss = Loss {
-        text: if sys_error.is_some() { "unbekannt".into() } else { sys_lost.to_string() },
+        text: if sys_error.is_some() { "unknown".into() } else { sys_lost.to_string() },
         clean: sys_error.is_none() && sys_lost == 0,
     };
 
     let rows = [
         ("ETW Kernel-Power", Source::Etw, etw_loss),
         ("HID System Control", Source::Hid, hid_loss),
-        ("Ereignisprot. System", Source::System, sys_loss),
+        ("Event log System", Source::System, sys_loss),
     ];
     evaluate(out, &rec, &rows, &windows, &deviations, finished, from, to);
 
     if let Some(e) = &rec.write_error {
-        out.line(format!("\nFEHLER: Rohdaten sind unvollständig: {e}"));
+        out.line(format!("\nERROR: Raw data is incomplete: {e}"));
     }
-    out.line(format!("\nRohdaten ({} Zeilen): {}", rec.lines, raw.display()));
-    let report = dir.join("bericht.txt");
-    println!("Bericht: {}", report.display());
+    out.line(format!("\nRaw data ({} lines): {}", rec.lines, raw.display()));
+    let report = dir.join("report.txt");
+    println!("Report: {}", report.display());
     if let Err(e) = std::fs::write(&report, &out.0) {
-        println!("FEHLER: Bericht lässt sich nicht speichern: {e}");
+        println!("ERROR: Cannot save the report: {e}");
         return 1;
     }
-    println!("\nBitte die Tabelle oder bericht.txt zurückmelden. Erst danach folgt Phase 2.");
     i32::from(!finished)
 }
 
@@ -466,10 +471,10 @@ fn evaluate(
     let ranked: Vec<Vec<Score>> =
         rows.iter().map(|(_, s, _)| rank(&rec.tally, *s, windows, from, to)).collect();
 
-    out.line("\n3. Ergebnis");
+    out.line("\n3. Result");
     out.line(format!(
         "   {:<21} {:>8} {:>8} {:>8} {:>8} {:>10}  {}",
-        "Quelle", "einzeln", "schnell", "gesperrt", "erkannt", "Fehlalarme", "verlorene Events"
+        "Source", "single", "fast", "locked", "detected", "false al.", "lost events"
     ));
     for ((name, _, loss), r) in rows.iter().zip(&ranked) {
         let none = Score::default();
@@ -487,31 +492,31 @@ fn evaluate(
         ));
     }
 
-    out.line("\n   Beste Meldungsmuster je Quelle");
+    out.line("\n   Best event patterns per source");
     for ((name, src, _), r) in rows.iter().zip(&ranked) {
         let events = rec.tally.events.get(src).copied().unwrap_or(0);
-        out.line(format!("   {name}: {events} Meldungen insgesamt, {} Muster verglichen", r.len()));
+        out.line(format!("   {name}: {events} events in total, {} patterns compared", r.len()));
         let mut shown = 0;
         for s in r.iter().filter(|s| s.useful()).take(8) {
             shown += 1;
-            let extra = s.per_press.map(|k| format!(", {k} Meldungen pro Druck")).unwrap_or_default();
+            let extra = s.per_press.map(|k| format!(", {k} events per press")).unwrap_or_default();
             out.line(format!(
-                "     {:<52} {}/{expected} erkannt, {} Fehlalarme (Gegenprobe {}){extra}",
+                "     {:<52} {}/{expected} detected, {} false alarms (control {}){extra}",
                 s.pattern, s.detected, s.false_alarms, s.quiet
             ));
         }
         if shown == 0 {
-            out.line("     kein Muster, das zu den Drücken passt");
+            out.line("     no pattern that fits the presses");
         }
     }
 
     out.line("");
     let complete = finished && deviations.is_empty();
     if !finished {
-        out.line("   UNGÜLTIG: Der Test wurde nicht zu Ende geführt. Bitte wiederholen.");
+        out.line("   INVALID: The test was not completed. Please repeat it.");
     }
     for d in deviations {
-        out.line(format!("   UNGÜLTIG: {d}. Bitte wiederholen."));
+        out.line(format!("   INVALID: {d}. Please repeat the test."));
     }
     if !complete {
         return;
@@ -523,10 +528,10 @@ fn evaluate(
         .map(|((n, _, _), _)| *n)
         .collect();
     if good.is_empty() {
-        out.line("   Keine Quelle hat in diesem Test alle Drücke ohne Fehlalarm und ohne Verlust erkannt.");
+        out.line("   No source detected all presses in this test without a false alarm and without losses.");
     } else {
         out.line(format!(
-            "   Alle {expected} Drücke ohne Fehlalarm in diesem Test: {}",
+            "   All {expected} presses without a false alarm in this test: {}",
             good.join(", ")
         ));
     }
@@ -541,11 +546,11 @@ mod tests {
     fn report(name: &str, deviations: &[String], finished: bool) -> String {
         let dir = std::env::temp_dir().join(format!("powerlog-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let raw = dir.join("rohdaten.jsonl");
+        let raw = dir.join("raw.jsonl");
         let (tx, rx) = channel();
         let t0 = now();
         let at = |s: i64| t0 + s * SEC;
-        tx.send(Msg::Mark { time: t0, text: "Rechentest \"ä\"".into() }).unwrap();
+        tx.send(Msg::Mark { time: t0, text: "Counting test \"\u{e4}\"".into() }).unwrap();
         for s in [1, 11] {
             let m = Msg::Hid { time: at(s), device: "X".into(), report: vec![1, 2], pressed: vec![0x81] };
             tx.send(m).unwrap();
@@ -563,7 +568,7 @@ mod tests {
         let rows = [
             ("ETW Kernel-Power", Source::Etw, loss(true)),
             ("HID System Control", Source::Hid, loss(true)),
-            ("Ereignisprot. System", Source::System, loss(true)),
+            ("Event log System", Source::System, loss(true)),
         ];
         let mut out = Out(String::new());
         evaluate(&mut out, &rec, &rows, &[w(0, 10, 1), w(10, 20, 1)], deviations, finished, at(0), at(30));
@@ -573,13 +578,13 @@ mod tests {
     #[test]
     fn table_and_verdict() {
         let r = report("ok", &[], true);
-        assert!(r.contains("in diesem Test: HID System Control\n"), "{r}");
+        assert!(r.contains("in this test: HID System Control\n"), "{r}");
     }
 
     #[test]
     fn incomplete_test_never_names_a_winner() {
-        for r in [report("dev", &["Teil A: 9 statt 10".into()], true), report("abort", &[], false)] {
-            assert!(r.contains("UNGÜLTIG") && !r.contains("in diesem Test:"), "{r}");
+        for r in [report("dev", &["Part A: 9 instead of 10".into()], true), report("abort", &[], false)] {
+            assert!(r.contains("INVALID") && !r.contains("in this test:"), "{r}");
         }
     }
 }

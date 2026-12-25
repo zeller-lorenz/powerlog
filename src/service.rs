@@ -1,6 +1,8 @@
 //! The Windows service: running under the service manager, `run`, `install` and `uninstall`.
 
 use std::ffi::c_void;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -16,6 +18,9 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, DACL_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 use windows_sys::Win32::System::Services::*;
 
@@ -111,7 +116,7 @@ pub fn run_as_service() -> i32 {
         SERVICE_TABLE_ENTRYW { lpServiceName: null_mut(), lpServiceProc: None },
     ];
     if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
-        eprintln!("\"{ARG}\" ruft nur der Windows-Dienstmanager auf. Zum Testen: powerlog run");
+        eprintln!("\"{ARG}\" is only called by the Windows service manager. For testing: powerlog run");
         return 1;
     }
     0
@@ -124,13 +129,13 @@ fn need_admin(command: &str) -> bool {
         return false;
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| EXE.into());
-    eprintln!("Dafür sind Administratorrechte nötig. In einem Terminal als Administrator:");
+    eprintln!("This needs administrator rights. In a terminal as administrator:");
     eprintln!("  & \"{}\" {command}", exe.display());
     true
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> i32 {
-    eprintln!("FEHLER: {what}: {e}");
+    eprintln!("ERROR: {what}: {e}");
     1
 }
 
@@ -138,24 +143,24 @@ pub fn run_console() -> i32 {
     if need_admin("run") {
         return 1;
     }
-    let dir = match data_dir() {
+    let dir = match secure_data_dir() {
         Ok(d) => d,
-        Err(e) => return fail("Datenordner", e),
+        Err(e) => return fail("Data folder", e),
     };
     let mut w = match Writer::open(&dir, true) {
         Ok(w) => w,
         Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-            eprintln!("Ein anderer PowerLog schreibt gerade in {}, vermutlich der Dienst.", dir.display());
-            eprintln!("Für den Test in der Konsole zuerst: Stop-Service {NAME}");
+            eprintln!("Another PowerLog is writing to {}, probably the service.", dir.display());
+            eprintln!("To test in the console, first run: Stop-Service {NAME}");
             return 1;
         }
-        Err(e) => return fail("Protokolle öffnen", e),
+        Err(e) => return fail("Opening the logs", e),
     };
     catch_ctrl_c();
     let _quick = NoQuickEdit::new();
-    println!("PowerLog läuft in der Konsole. Es schreibt in dieselben Dateien wie der Dienst:");
+    println!("PowerLog is running in the console. It writes to the same files as the service:");
     println!("  {}", dir.display());
-    println!("Beenden mit Strg+C.\n");
+    println!("Stop with Ctrl+C.\n");
     let (tx, rx) = channel();
     let t = tx.clone();
     std::thread::spawn(move || {
@@ -228,10 +233,10 @@ impl Sc {
                 return Ok(());
             }
             if state == SERVICE_RUNNING && s.dwCurrentState == SERVICE_STOPPED {
-                return Err(format!("beendet mit Fehler {}: {}", s.dwWin32ExitCode, err_text(s.dwWin32ExitCode)));
+                return Err(format!("stopped with error {}: {}", s.dwWin32ExitCode, err_text(s.dwWin32ExitCode)));
             }
             if t.elapsed() > limit {
-                return Err("Zeit abgelaufen".into());
+                return Err("timed out".into());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -261,7 +266,7 @@ impl Sc {
 
     /// Description, no delayed start, restart after errors.
     fn configure(&self) -> Result<(), u32> {
-        let mut text = wide("Protokolliert jeden Druck auf den Netzschalter dieses PCs.");
+        let mut text = wide("Logs every press of this PC's power button.");
         let d = SERVICE_DESCRIPTIONW { lpDescription: text.as_mut_ptr() };
         self.set(SERVICE_CONFIG_DESCRIPTION, &d as *const _ as *const c_void)?;
         let d = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: 0 };
@@ -296,27 +301,72 @@ pub fn state() -> Result<State, String> {
     let q = s.query().map_err(err_text)?;
     Ok(match q.dwCurrentState {
         SERVICE_RUNNING => State::Running(q.dwProcessId),
-        SERVICE_STOPPED => State::Other("beendet"),
-        SERVICE_START_PENDING => State::Other("startet gerade"),
-        SERVICE_STOP_PENDING => State::Other("wird gerade beendet"),
-        _ => State::Other("angehalten"),
+        SERVICE_STOPPED => State::Other("stopped"),
+        SERVICE_START_PENDING => State::Other("starting"),
+        SERVICE_STOP_PENDING => State::Other("stopping"),
+        _ => State::Other("paused"),
     })
 }
 
 // ---------------------------------------------------------------- install, uninstall
 
-/// Only SYSTEM and administrators may write here, everyone may read. By default every user may
-/// create files in ProgramData, and a service running as SYSTEM must not trust those.
-fn protect(dir: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    if !meta.is_dir() {
-        return Err("ist kein normaler Ordner".into());
+/// Creates %ProgramData%\PowerLog if needed and makes it safe to write to with high rights.
+///
+/// By default every user may create files in ProgramData. So before the folder is locked, someone
+/// could have put links there that lead to other files, or own a log file and change it later.
+pub fn secure_data_dir() -> Result<PathBuf, String> {
+    let dir = data_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Creating the data folder: {e}"))?;
+    // Before: changing rights must not reach other files through a link.
+    refuse_links(&dir)?;
+    protect(&dir)?;
+    // After: from here on no ordinary user can add one, so this result stays true.
+    refuse_links(&dir)?;
+    let old = OLD_LOGS.map(|(old, _)| old);
+    for f in [engine::PRESSES, engine::UNKNOWN, engine::SERVICE, INSTALLED].into_iter().chain(old) {
+        let p = dir.join(f);
+        if p.exists() {
+            protect(&p)?;
+        }
     }
+    Ok(dir)
+}
+
+/// Fails if the folder itself or anything in it is a symbolic link, junction or hard link.
+fn refuse_links(path: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let refused = || {
+        Err(format!("{} is a link. Stopped for security reasons, please check and remove it.", path.display()))
+    };
+    let meta = std::fs::symlink_metadata(path).map_err(err)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return refused();
+    }
+    if meta.is_dir() {
+        for e in std::fs::read_dir(path).map_err(err)? {
+            refuse_links(&e.map_err(err)?.path())?;
+        }
+        return Ok(());
+    }
+    let f = std::fs::File::open(path).map_err(err)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+        return Err(err(std::io::Error::last_os_error()));
+    }
+    if info.nNumberOfLinks != 1 {
+        return refused();
+    }
+    Ok(())
+}
+
+/// Only SYSTEM and administrators may write, users may read; the owner is the administrators.
+fn protect(path: &Path) -> Result<(), String> {
+    let failed = |e: String| format!("Securing {}: {e}", path.display());
     let sddl = wide("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)");
     unsafe {
         let mut sd: *mut c_void = null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) == 0 {
-            return Err(last_err());
+            return Err(failed(last_err()));
         }
         let (mut dacl, mut owner): (*mut ACL, _) = (null_mut(), null_mut());
         let (mut present, mut defaulted) = (0, 0);
@@ -326,7 +376,7 @@ fn protect(dir: &Path) -> Result<(), String> {
             ERROR_INVALID_SECURITY_DESCR
         } else {
             SetNamedSecurityInfoW(
-                wide(&dir.to_string_lossy()).as_ptr(),
+                wide(&path.to_string_lossy()).as_ptr(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 owner,
@@ -337,10 +387,32 @@ fn protect(dir: &Path) -> Result<(), String> {
         };
         LocalFree(sd);
         if r != 0 {
-            return Err(err_text(r));
+            return Err(failed(err_text(r)));
         }
     }
     Ok(())
+}
+
+/// Log names before version 0.6.0 and what they are called now.
+const OLD_LOGS: [(&str, &str); 2] =
+    [("dienst.jsonl", engine::SERVICE), ("unbekannt.jsonl", engine::UNKNOWN)];
+
+/// Never overwrites a log: if both names exist, the old file stays as it is.
+fn rename_old_logs(dir: &Path) {
+    for (old, new) in OLD_LOGS {
+        let (from, to) = (dir.join(old), dir.join(new));
+        if !from.exists() {
+            continue;
+        }
+        if to.exists() {
+            println!("Kept {old}, because {new} already exists");
+            continue;
+        }
+        match patiently(|| std::fs::rename(&from, &to)) {
+            Ok(()) => println!("Renamed {old} to {new}"),
+            Err(e) => println!("WARNING: Cannot rename {old} to {new}: {e}"),
+        }
+    }
 }
 
 /// The process may live on for a moment after the service has reported "stopped".
@@ -364,7 +436,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 pub fn install() -> i32 {
     if cfg!(debug_assertions) {
-        eprintln!("Das ist ein Debug-Build. Bitte die Release-EXE aus target\\release verwenden.");
+        eprintln!("This is a debug build. Please use the release EXE from target\\release.");
         return 1;
     }
     if need_admin("install") {
@@ -372,14 +444,14 @@ pub fn install() -> i32 {
     }
     match try_install() {
         Ok(()) => {
-            println!("\nOb der Dienst Drücke erkennt, zeigt erst Ihr Test am Taster.\n");
+            println!("\nNow press the power button to check that the service detects it.\n");
             // The session starts right after the service reports "running".
             std::thread::sleep(Duration::from_secs(2));
             status::run();
             0
         }
         Err(e) => {
-            eprintln!("FEHLER: {e}");
+            eprintln!("ERROR: {e}");
             1
         }
     }
@@ -388,28 +460,26 @@ pub fn install() -> i32 {
 fn try_install() -> Result<(), String> {
     let step = |what: &'static str| move |e: String| format!("{what}: {e}");
     let io = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
-    let sc = |what: &'static str| move |e: u32| format!("{what}: {} (Fehler {e})", err_text(e));
+    let sc = |what: &'static str| move |e: u32| format!("{what}: {} (error {e})", err_text(e));
 
-    let data = data_dir()?;
-    std::fs::create_dir_all(&data).map_err(io("Datenordner anlegen"))?;
-    protect(&data).map_err(step("Datenordner absichern"))?;
-    println!("Datenordner abgesichert: {}", data.display());
+    let data = secure_data_dir()?;
+    println!("Data folder secured: {}", data.display());
 
     let dir = program_dir()?;
     let target: PathBuf = dir.join(EXE);
-    let source = std::env::current_exe().map_err(io("Eigene EXE finden"))?;
+    let source = std::env::current_exe().map_err(io("Finding this EXE"))?;
     let in_place = same_file(&source, &target);
-    let fresh = dir.join("powerlog.exe.neu");
+    let fresh = dir.join("powerlog.exe.new");
     if !in_place {
-        std::fs::create_dir_all(&dir).map_err(io("Programmordner anlegen"))?;
-        std::fs::copy(&source, &fresh).map_err(io("EXE kopieren"))?;
+        std::fs::create_dir_all(&dir).map_err(io("Creating the program folder"))?;
+        std::fs::copy(&source, &fresh).map_err(io("Copying the EXE"))?;
     }
 
     let access = SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP;
-    let old = open(access).map_err(sc("Dienst öffnen"))?;
+    let old = open(access).map_err(sc("Opening the service"))?;
     if let Some(s) = &old {
-        s.stop().map_err(step("Laufenden Dienst beenden"))?;
-        println!("Vorhandener Dienst beendet, wird aktualisiert");
+        s.stop().map_err(step("Stopping the running service"))?;
+        println!("Existing service stopped, updating it");
     }
     if !in_place {
         if let Err(e) = patiently(|| std::fs::rename(&fresh, &target)) {
@@ -417,10 +487,12 @@ fn try_install() -> Result<(), String> {
             if let Some(s) = &old {
                 let _ = s.start(); // better the old version than none
             }
-            return Err(format!("EXE ersetzen: {e}"));
+            return Err(format!("Replacing the EXE: {e}"));
         }
-        println!("Kopiert nach {}", target.display());
+        println!("Copied to {}", target.display());
     }
+    etw::stop_by_name(&etw::SERVICE_BEFORE_0_6); // only there if that version had crashed
+    rename_old_logs(&data);
 
     let (name, title) = (wide(NAME), wide("PowerLog"));
     let command = wide(&format!("\"{}\" {ARG}", target.display()));
@@ -441,11 +513,11 @@ fn try_install() -> Result<(), String> {
                     title.as_ptr(),
                 )
             })
-            .map_err(sc("Dienst ändern"))?;
+            .map_err(sc("Changing the service"))?;
             s
         }
         None => {
-            let m = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).map_err(sc("Dienstmanager"))?;
+            let m = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).map_err(sc("Service manager"))?;
             checked(unsafe {
                 CreateServiceW(
                     m.0,
@@ -463,24 +535,24 @@ fn try_install() -> Result<(), String> {
                     null(),
                 )
             })
-            .map_err(sc("Dienst anlegen"))?
+            .map_err(sc("Creating the service"))?
         }
     };
-    service.configure().map_err(sc("Dienst einstellen"))?;
-    println!("Dienst \"{NAME}\" eingerichtet: LocalSystem, automatischer Start, Neustart bei Fehlern");
+    service.configure().map_err(sc("Configuring the service"))?;
+    println!("Service \"{NAME}\" set up: LocalSystem, automatic start, restart after errors");
 
-    let build = windows_build().ok_or("Windows-Build ist nicht lesbar")?;
+    let build = windows_build().ok_or("The Windows build is not readable")?;
     let info = format!(
         "{{\"time\":{},\"version\":\"{}\",\"windows_build\":{}}}\n",
         js(&fmt_time(now())),
         env!("CARGO_PKG_VERSION"),
         js(&build)
     );
-    std::fs::write(data.join(INSTALLED), info).map_err(io("Installationsdaten speichern"))?;
-    println!("Windows-Build {build} als Vergleichswert gespeichert");
+    std::fs::write(data.join(INSTALLED), info).map_err(io("Saving the installation data"))?;
+    println!("Saved Windows build {build} for comparison");
 
-    service.start().map_err(step("Dienst starten"))?;
-    println!("Dienst gestartet");
+    service.start().map_err(step("Starting the service"))?;
+    println!("Service started");
     Ok(())
 }
 
@@ -492,15 +564,15 @@ pub fn uninstall() -> i32 {
     match open(SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE) {
         Ok(Some(s)) => {
             if let Err(e) = s.stop() {
-                return fail("Dienst beenden", e);
+                return fail("Stopping the service", e);
             }
             if let Err(e) = ok(unsafe { DeleteService(s.0) }) {
-                return fail("Dienst entfernen", err_text(e));
+                return fail("Removing the service", err_text(e));
             }
-            println!("Dienst beendet und entfernt");
+            println!("Service stopped and removed");
         }
-        Ok(None) => println!("Der Dienst war nicht installiert"),
-        Err(e) => return fail("Dienst öffnen", err_text(e)),
+        Ok(None) => println!("The service was not installed"),
+        Err(e) => return fail("Opening the service", err_text(e)),
     }
     // Only left over if the service had crashed. `run` uses the same name and holds the log open.
     if etw::exists(&etw::SERVICE) == Ok(true) {
@@ -509,29 +581,82 @@ pub fn uninstall() -> i32 {
                 && std::fs::OpenOptions::new().write(true).open(d.join(engine::PRESSES)).is_err()
         });
         if in_use {
-            println!("ETW-Sitzung bleibt: PowerLog läuft noch in einer Konsole");
+            println!("ETW session kept: PowerLog is still running in a console");
         } else if etw::stop_by_name(&etw::SERVICE) == 0 {
-            println!("Übrig gebliebene ETW-Sitzung beendet");
+            println!("Stopped a leftover ETW session");
         }
     }
     if let Ok(dir) = program_dir() {
         let exe = dir.join(EXE);
         if std::env::current_exe().is_ok_and(|me| same_file(&me, &exe)) {
-            println!("Die laufende EXE kann sich nicht selbst löschen. Danach bitte ausführen:");
+            println!("The running EXE cannot delete itself. Afterwards please run:");
             println!("  Remove-Item -Recurse -LiteralPath \"{}\"", dir.display());
         } else if exe.exists() {
             match patiently(|| std::fs::remove_file(&exe)) {
                 Ok(()) => {
                     let _ = std::fs::remove_dir(&dir); // only if nothing else is in it
-                    println!("Gelöscht: {}", exe.display());
+                    println!("Deleted: {}", exe.display());
                 }
-                Err(e) => code = fail("EXE löschen", e),
+                Err(e) => code = fail("Deleting the EXE", e),
             }
         }
     }
     if let Ok(d) = data_dir() {
         let _ = std::fs::remove_file(d.join(INSTALLED));
-        println!("Die Protokolle bleiben in {}", d.display());
+        println!("The logs stay in {}", d.display());
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_logs_are_renamed_but_never_overwrite() {
+        let d = std::env::temp_dir().join(format!("powerlog-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (f, text) in [("dienst.jsonl", "a"), ("unbekannt.jsonl", "old"), ("unknown.jsonl", "new")] {
+            std::fs::write(d.join(f), text).unwrap();
+        }
+        rename_old_logs(&d);
+        rename_old_logs(&d); // a second update changes nothing
+        let read = |f: &str| std::fs::read_to_string(d.join(f)).ok();
+        assert_eq!((read("service.jsonl").as_deref(), read("dienst.jsonl")), (Some("a"), None));
+        assert_eq!(read("unbekannt.jsonl").as_deref(), Some("old"));
+        assert_eq!(read("unknown.jsonl").as_deref(), Some("new"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn planted_links_are_refused() {
+        let base = std::env::temp_dir().join(format!("powerlog-links-{}", std::process::id()));
+        let (data, other) = (base.join("data"), base.join("other"));
+        std::fs::create_dir_all(data.join("diagnose-x")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(data.join("events.jsonl"), "x").unwrap();
+        std::fs::write(data.join("diagnose-x/report.txt"), "x").unwrap();
+        std::fs::write(other.join("victim"), "x").unwrap();
+        assert_eq!(refuse_links(&data), Ok(()));
+
+        let hard = data.join("unknown.jsonl");
+        std::fs::hard_link(other.join("victim"), &hard).unwrap();
+        assert!(refuse_links(&data).unwrap_err().contains("unknown.jsonl is a link"));
+        std::fs::remove_file(&hard).unwrap();
+
+        // A junction, which any user may create, one level down.
+        let junction = data.join("diagnose-x").join("j");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&junction, &other])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(refuse_links(&data).unwrap_err().contains("is a link"));
+        assert!(refuse_links(&junction).is_err());
+        std::fs::remove_dir(&junction).unwrap();
+
+        assert_eq!(refuse_links(&data), Ok(()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

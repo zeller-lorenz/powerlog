@@ -34,7 +34,9 @@ pub struct Options {
 pub const DIAGNOSE: Options =
     Options { name: "PowerLogDiagnose", ids: &[], buffer_kb: 256, clock: 1 };
 pub const SERVICE: Options =
-    Options { name: "PowerLogDienst", ids: &[555], buffer_kb: 64, clock: 2 };
+    Options { name: "PowerLogService", ids: &[555], buffer_kb: 64, clock: 2 };
+/// Name of the service session before version 0.6.0; only used to clean it up when updating.
+pub const SERVICE_BEFORE_0_6: Options = Options { name: "PowerLogDienst", ..SERVICE };
 
 pub enum Signal {
     Event(RawEvent),
@@ -216,7 +218,7 @@ impl Session {
                 r = StartTraceW(&mut handle, name.as_ptr(), &mut props(options).p);
             }
             if r != 0 {
-                return Err(format!("StartTrace: {} (Fehler {r})", err_text(r)));
+                return Err(format!("StartTrace: {} (error {r})", err_text(r)));
             }
         }
         let ctx = Arc::new(Ctx::new(sink, options.ids));
@@ -256,7 +258,7 @@ impl Session {
             )
         };
         if r != 0 {
-            return Err(format!("EnableTraceEx2: {} (Fehler {r})", err_text(r)));
+            return Err(format!("EnableTraceEx2: {} (error {r})", err_text(r)));
         }
         Ok(s)
     }
@@ -302,10 +304,10 @@ impl Session {
             unsafe { CloseTrace(self.consumer) };
         }
         if r != 0 {
-            return Err(format!("ControlTrace: {} (Fehler {r})", err_text(r)));
+            return Err(format!("ControlTrace: {} (error {r})", err_text(r)));
         }
         if trace != 0 {
-            return Err(format!("ProcessTrace: {} (Fehler {trace})", err_text(trace)));
+            return Err(format!("ProcessTrace: {} (error {trace})", err_text(trace)));
         }
         Ok(lost_from(&p, self.ctx.lost_notes.load(Ordering::Relaxed)))
     }
@@ -353,13 +355,26 @@ impl Info {
     }
 }
 
-fn load_info(call: impl Fn(*mut TRACE_EVENT_INFO, *mut u32) -> u32) -> Option<Info> {
-    let mut n = 0u32;
-    if call(null_mut(), &mut n) != ERROR_INSUFFICIENT_BUFFER {
-        return None;
+/// Asks for the size, then for the data, in an 8-byte aligned buffer. The size can be outdated by
+/// the second call (seen when two threads read the manifest at once), so it is asked for again.
+fn read_sized<T>(call: impl Fn(*mut T, *mut u32) -> u32) -> Result<Vec<u64>, u32> {
+    let mut b: Vec<u64> = Vec::new();
+    let mut r = ERROR_INSUFFICIENT_BUFFER;
+    for _ in 0..20 {
+        let mut n = (b.len() * 8) as u32;
+        let p = if b.is_empty() { null_mut() } else { b.as_mut_ptr() as *mut T };
+        r = call(p, &mut n);
+        match r {
+            0 if !b.is_empty() => return Ok(b),
+            ERROR_INSUFFICIENT_BUFFER => b = vec![0u64; (n as usize).div_ceil(8) + 1],
+            _ => break,
+        }
     }
-    let mut b = vec![0u64; (n as usize).div_ceil(8) + 1];
-    (call(b.as_mut_ptr() as *mut TRACE_EVENT_INFO, &mut n) == 0).then_some(Info(b))
+    Err(r)
+}
+
+fn load_info(call: impl Fn(*mut TRACE_EVENT_INFO, *mut u32) -> u32) -> Option<Info> {
+    read_sized(call).ok().map(Info)
 }
 
 pub struct EventDef {
@@ -376,17 +391,9 @@ pub struct EventDef {
 /// Every event definition of the provider in the manifest installed on this PC.
 pub fn manifest() -> Result<Vec<EventDef>, String> {
     unsafe {
-        let mut n = 0u32;
-        let r = TdhEnumerateManifestProviderEvents(&KERNEL_POWER, null_mut(), &mut n);
-        if r != ERROR_INSUFFICIENT_BUFFER {
-            return Err(format!("{} (Fehler {r})", err_text(r)));
-        }
-        let mut b = vec![0u64; (n as usize).div_ceil(8) + 1];
-        let p = b.as_mut_ptr() as *mut PROVIDER_EVENT_INFO;
-        let r = TdhEnumerateManifestProviderEvents(&KERNEL_POWER, p, &mut n);
-        if r != 0 {
-            return Err(format!("{} (Fehler {r})", err_text(r)));
-        }
+        let b = read_sized(|p, n| TdhEnumerateManifestProviderEvents(&KERNEL_POWER, p, n))
+            .map_err(|r| format!("{} (error {r})", err_text(r)))?;
+        let p = b.as_ptr() as *const PROVIDER_EVENT_INFO;
         let first = std::ptr::addr_of!((*p).EventDescriptorsArray) as *const EVENT_DESCRIPTOR;
         let mut out = Vec::new();
         for i in 0..(*p).NumberOfEvents as usize {
@@ -583,14 +590,14 @@ mod tests {
         // Its own name: the installed service may be running and using the real one.
         const TEST: Options = Options { name: "PowerLogTest", ..SERVICE };
         let e = Session::start(&TEST, Box::new(|_| {})).err().expect("needs administrator");
-        assert!(e.contains("Fehler 5"), "{e}");
+        assert!(e.contains("error 5"), "{e}");
     }
 
     /// Runs the receiving code on a trace file recorded by Windows (POWERLOG_TEST_ETL=path).
     #[test]
     fn receives_events_from_a_trace_file() {
         let Ok(path) = std::env::var("POWERLOG_TEST_ETL") else {
-            println!("POWERLOG_TEST_ETL nicht gesetzt, übersprungen");
+            println!("POWERLOG_TEST_ETL not set, skipped");
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -609,9 +616,24 @@ mod tests {
                 complete += dec.decode(&e).complete as u32;
             }
         }
-        println!("{all} Events, {ours} von Kernel-Power, {complete} davon vollständig gelesen, ab {}",
+        println!("{all} events, {ours} from Kernel-Power, {complete} of them fully decoded, starting {}",
             crate::win::fmt_time(first.unwrap_or(0)));
         assert!(all > 0);
+    }
+
+    #[test]
+    fn outdated_size_is_asked_for_again() {
+        let sizes = std::cell::RefCell::new(vec![16u32, 64, 64]);
+        let b = read_sized(|p: *mut u8, n| unsafe {
+            let need = sizes.borrow_mut().remove(0);
+            if p.is_null() || *n < need {
+                *n = need;
+                return ERROR_INSUFFICIENT_BUFFER;
+            }
+            0
+        });
+        assert!(b.unwrap().len() * 8 >= 64);
+        assert_eq!(read_sized(|_: *mut u8, _| 5), Err(5));
     }
 
     #[test]
@@ -625,7 +647,7 @@ mod tests {
 
     #[test]
     fn missing_session_is_reported_as_missing() {
-        const NONE: Options = Options { name: "PowerLogGibtEsNicht", ids: &[], buffer_kb: 64, clock: 2 };
+        const NONE: Options = Options { name: "PowerLogDoesNotExist", ids: &[], buffer_kb: 64, clock: 2 };
         assert_eq!(exists(&NONE), Ok(false));
     }
 }

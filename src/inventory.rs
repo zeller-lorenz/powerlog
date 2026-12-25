@@ -27,17 +27,17 @@ pub struct Button {
 fn classify(ids: &[String]) -> Option<&'static str> {
     let has = |needle: &str| ids.iter().any(|i| i.contains(needle));
     if has("PNP0C0C") {
-        Some("ACPI-Netzschalter (PNP0C0C)")
+        Some("ACPI power button (PNP0C0C)")
     } else if has("FIXEDBUTTON") {
         Some("ACPI Fixed Button")
     } else if has("PNP0C0E") {
-        Some("ACPI-Schlaftaste (PNP0C0E)")
+        Some("ACPI sleep button (PNP0C0E)")
     } else if has("PNP0C0D") {
-        Some("ACPI-Deckelschalter (PNP0C0D)")
+        Some("ACPI lid switch (PNP0C0D)")
     } else if has("PNP0C40") || has("ACPI0011") || has("VEN_ACPI&DEV_0011") {
-        Some("GPIO-/Tasten-Array")
+        Some("GPIO/button array")
     } else if has("BUTTONCONVERTER") || has("HIDINTERRUPT") {
-        Some("GPIO-Button als HID")
+        Some("GPIO button as HID")
     } else if has("HID_DEVICE_SYSTEM_CONTROL") || has("UP:0001_U:0080") {
         Some("HID System Control")
     } else {
@@ -136,13 +136,13 @@ impl Setting {
 
 pub fn action_name(v: Option<u32>) -> String {
     match v {
-        Some(0) => "Nichts unternehmen".into(),
-        Some(1) => "Energie sparen".into(),
-        Some(2) => "Ruhezustand".into(),
-        Some(3) => "Herunterfahren".into(),
-        Some(4) => "Bildschirm ausschalten".into(),
-        Some(n) => format!("unbekannter Wert {n}"),
-        None => "nicht lesbar".into(),
+        Some(0) => "Do nothing".into(),
+        Some(1) => "Sleep".into(),
+        Some(2) => "Hibernate".into(),
+        Some(3) => "Shut down".into(),
+        Some(4) => "Turn off the display".into(),
+        Some(n) => format!("unknown value {n}"),
+        None => "not readable".into(),
     }
 }
 

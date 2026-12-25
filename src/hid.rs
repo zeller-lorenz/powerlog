@@ -236,11 +236,11 @@ mod tests {
     fn listener_starts_and_stops() {
         let devs = devices();
         for d in &devs {
-            println!("{} ({} Byte)", d.label, d.report_len);
+            println!("{} ({} bytes)", d.label, d.report_len);
         }
         let (tx, _rx) = std::sync::mpsc::channel();
         let l = Listener::start(&devs, tx);
-        println!("offen: {} von {}, {:?}", l.open, devs.len(), l.errors);
+        println!("open: {} of {}, {:?}", l.open, devs.len(), l.errors);
         assert_eq!(l.open, devs.len());
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(l.stop().is_empty());

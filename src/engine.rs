@@ -13,8 +13,8 @@ use crate::record::json_fields;
 use crate::win::{err_text, fmt_time, guid_eq, hex, js, now};
 
 pub const PRESSES: &str = "events.jsonl";
-pub const UNKNOWN: &str = "unbekannt.jsonl";
-pub const SERVICE: &str = "dienst.jsonl";
+pub const UNKNOWN: &str = "unknown.jsonl";
+pub const SERVICE: &str = "service.jsonl";
 
 const CHECK: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(30);
@@ -284,18 +284,24 @@ mod tests {
     use std::path::PathBuf;
     use windows_sys::Win32::System::Diagnostics::Etw::{EVENT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER};
 
-    /// All 17 events with ID 555 of the test at the real button, unchanged from rohdaten.jsonl.
-    const REAL: &str = include_str!("testdata/druecke_555.jsonl");
+    /// All 17 events with ID 555 of the test at the real button, unchanged from the raw data.
+    const REAL: &str = include_str!("testdata/presses_555.jsonl");
     /// Three events of the noise that the ID filter must keep out, from the same file.
-    const NOISE: &str = include_str!("testdata/rauschen_557.jsonl");
+    const NOISE: &str = include_str!("testdata/noise_557.jsonl");
+
+    /// The press at the real button with the setting "shut down", from unknown.jsonl.
+    const REAL_SHUTDOWN: &str = include_str!("testdata/press_shutdown_555.jsonl");
+    /// Two shutdowns that Windows itself carried out through winlogon.exe, from the same file.
+    const NOT_THE_BUTTON: &str = include_str!("testdata/start_menu_shutdown_555.jsonl");
 
     fn raw(line: &str) -> RawEvent {
         let num = |k| value(line, k).unwrap().parse::<i64>().unwrap();
         let mut h: EVENT_HEADER = unsafe { std::mem::zeroed() };
-        assert_eq!(value(line, "provider").unwrap(), guid_str(&etw::KERNEL_POWER));
+        // unknown.jsonl holds only this provider and does not name it.
+        assert_eq!(value(line, "provider").unwrap_or(&guid_str(&etw::KERNEL_POWER)), guid_str(&etw::KERNEL_POWER));
         h.ProviderId = etw::KERNEL_POWER;
         h.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER as u16;
-        h.TimeStamp = num("filetime");
+        h.TimeStamp = value(line, "filetime").map_or(0, |v| v.parse().unwrap());
         h.ProcessId = num("pid") as u32;
         h.ThreadId = num("tid") as u32;
         let e = &mut h.EventDescriptor;
@@ -363,6 +369,7 @@ mod tests {
             ("Reason", "1"),
             ("TriggerFlags", "0x82"),
             ("PowerAction", "2"),
+            ("PowerAction", "3"), // what a shutdown from the start menu carries
             ("PowerActionFlags", "0x4"),
             ("MinState", "5"),
             ("RequesterName", "explorer.exe"),
@@ -404,6 +411,20 @@ mod tests {
         assert!(d.read(UNKNOWN).is_empty());
     }
 
+    /// One press with "shut down" is followed by a second event from winlogon.exe: one line, not two.
+    #[test]
+    fn press_that_shuts_down_counts_once_and_start_menu_does_not() {
+        assert_eq!((REAL_SHUTDOWN.lines().count(), NOT_THE_BUTTON.lines().count()), (1, 2));
+        let d = Dir::new("shutdown");
+        let mut w = Writer::open(&d.0, false).unwrap();
+        for l in REAL_SHUTDOWN.lines().chain(NOT_THE_BUTTON.lines()) {
+            w.event(&raw(l));
+        }
+        assert_eq!(d.read(PRESSES).len(), 1);
+        assert_eq!(d.read(UNKNOWN).len(), 2);
+        assert!(d.read(UNKNOWN).iter().all(|l| l.contains("winlogon.exe")));
+    }
+
     #[test]
     fn other_555_events_are_kept_but_not_counted() {
         let d = Dir::new("unknown");
@@ -422,7 +443,7 @@ mod tests {
         assert_eq!(u.len(), 2);
         assert!(u[0].contains("\"mismatch\":[\"Reason\"]"), "{}", u[0]);
         for f in &recorded(l).fields {
-            assert!(u[0].contains(&format!("\"{}\":", f.name)), "{} fehlt", f.name);
+            assert!(u[0].contains(&format!("\"{}\":", f.name)), "{} is missing", f.name);
         }
         assert!(u[1].contains("\"decoded\":false"));
         assert!(u[1].contains(&format!("\"data\":\"{}\"", hex(&cut.data))));

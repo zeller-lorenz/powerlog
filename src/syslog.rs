@@ -135,14 +135,14 @@ mod tests {
         while n < 500 {
             match rx.recv_timeout(std::time::Duration::from_secs(10)) {
                 Ok(Msg::Sys(x)) => {
-                    let e = parse(&x).unwrap_or_else(|| panic!("nicht lesbar: {x}"));
+                    let e = parse(&x).unwrap_or_else(|| panic!("not readable: {x}"));
                     assert!(!e.provider.is_empty() && e.record > 0);
                     n += 1;
                 }
                 _ => break,
             }
         }
-        println!("{n} Einträge gelesen");
+        println!("{n} entries read");
         assert!(n > 0);
         assert_eq!(l.stop(), None);
     }

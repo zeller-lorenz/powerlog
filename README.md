@@ -1,119 +1,127 @@
 # PowerLog
 
-Windows-Dienst, der jeden kurzen Druck auf den Power-Button des PCs mit Datum und Uhrzeit protokolliert. Er läuft im Hintergrund, auch bei gesperrtem Bildschirm, und braucht keinen eigenen Treiber.
+A Windows service that logs every short press of your PC's power button with date and time. It runs in the background, even while the screen is locked, and needs no driver of its own.
 
 ```text
-Nr Datum      Uhrzeit
--- -----      -------
- 1 2026-12-25 12:56:32.730
- 2 2026-12-25 12:56:34.502
- 3 2026-12-25 12:56:36.227
+   No.  Date        Time          UTC offset
+     1  2026-12-25  12:56:32.730  +01:00
+     2  2026-12-25  12:56:34.502  +01:00
+     3  2026-12-25  12:56:36.227  +01:00
 ```
 
-> **Getestet auf genau einem PC** (Windows 11, Build 26300.10251): 16 von 16 Drücken erkannt. PowerLog nutzt ein internes Windows-Ereignis, für das es keine Zusage von Microsoft gibt. Prüfe es deshalb nach der Installation und nach Windows-Updates am eigenen Taster.
+> **Tested on exactly one PC** (Windows 11, build 26300.10251). PowerLog relies on an internal Windows event that Microsoft makes no promises about. Check it with your own power button after installing and after Windows updates.
 
-## Voraussetzungen
+## Requirements
 
 - Windows 11 (x64)
-- Administratorrechte für Installation und Deinstallation
-- Netzschalter auf **„Nichts unternehmen“**: Systemsteuerung → Energieoptionen → „Auswählen, was beim Drücken des Netzschalters geschehen soll“. Bei Laptops auch für den Akkubetrieb einstellen.
+- Administrator rights to install and uninstall
+- The power button set to **"Do nothing"** or **"Shut down"**: Control Panel → Power Options → "Choose what the power buttons do". On laptops, set it for battery operation too.
 
-PowerLog ändert diese Einstellung nicht selbst. Mit anderen Einstellungen ist es nicht getestet.
+PowerLog never changes this setting. Sleep, hibernate and "Turn off the display" are untested, and `status` warns about them.
 
-## Installieren
+## Install
 
-1. `powerlog.exe` von der [Release-Seite](https://github.com/zeller-lorenz/powerlog/releases/latest) herunterladen oder [selbst bauen](#selbst-bauen). Die EXE ist nicht signiert, Windows kann deshalb beim Start warnen.
-2. PowerShell **als Administrator** öffnen und in den Ordner mit der Datei wechseln, zum Beispiel:
+1. Download `powerlog.exe` from the [release page](https://github.com/zeller-lorenz/powerlog/releases/latest) or [build it yourself](#build-it-yourself). The EXE is not signed, so Windows may show a warning.
+2. Open PowerShell **as administrator** and go to the folder with the file, for example:
 
    ```powershell
    cd "$HOME\Downloads"
    .\powerlog.exe install
    ```
 
-3. Ein paar Mal kurz auf den Power-Button drücken, 5 Sekunden warten und prüfen:
+3. Press the power button briefly, wait 5 seconds and check. If it is set to "Shut down", the PC shuts down, so save your work first and check after starting it again.
 
    ```powershell
    & "C:\Program Files\PowerLog\powerlog.exe" status
    ```
 
-   Bei „Letzter Druck“ muss die Uhrzeit des letzten Drucks stehen.
+   "Last press" must show the time of your press.
 
-Der Dienst startet ab jetzt automatisch mit Windows. Die heruntergeladene Datei wird nicht mehr gebraucht. Für ein Update einfach die neue Version genauso installieren.
+From now on the service starts with Windows. You no longer need the downloaded file. To update, install the new version the same way.
 
-**Taster immer nur kurz antippen.** Etwa 4 Sekunden Halten schaltet den PC hart aus.
+**Only tap the button.** Holding it for about 4 seconds cuts the power.
 
-## Tastendrücke als Tabelle anzeigen
+## Commands
 
-Dafür sind keine Administratorrechte nötig:
+Run them with the full path, for example `& "C:\Program Files\PowerLog\powerlog.exe" list`.
+
+| Command | Administrator | What it does |
+|---|---|---|
+| `list` | no | Lists all presses |
+| `list 10` | no | Lists the last 10 presses |
+| `status` | no | Shows whether the service works, the last press and any warnings |
+| `version` | no | Shows the version of this EXE and of the installed service |
+| `install` | yes | Installs or updates the service |
+| `uninstall` | yes | Removes the service and keeps the logs |
+| `run` | yes | Does the same as the service, visibly in the console. Stop the service first. |
+| `diagnose` | yes | Guided test that shows how this PC reports the power button |
+
+**Export as CSV:**
 
 ```powershell
 Get-Content "C:\ProgramData\PowerLog\events.jsonl" | ForEach-Object {
   if ($_ -match '"nr":(\d+),"time":"([\d-]+)T([\d:.]+)') {
-    [pscustomobject]@{ Nr = [int]$Matches[1]; Datum = $Matches[2]; Uhrzeit = $Matches[3] }
+    [pscustomobject]@{ Nr = [int]$Matches[1]; Date = $Matches[2]; Time = $Matches[3] }
   }
-} | Format-Table -AutoSize
+} | Export-Csv "$HOME\Desktop\powerlog.csv" -Delimiter ";" -Encoding utf8 -NoTypeInformation
 ```
 
-**Als CSV für Excel:** `Format-Table -AutoSize` in der letzten Zeile ersetzen durch
-
-```powershell
-Export-Csv "$HOME\Desktop\powerlog.csv" -Delimiter ";" -Encoding utf8 -NoTypeInformation
-```
-
-**Live mitlesen** (beenden mit Strg+C):
+**Follow live** (stop with Ctrl+C):
 
 ```powershell
 Get-Content "C:\ProgramData\PowerLog\events.jsonl" -Tail 10 -Wait
 ```
 
-Ein Druck erscheint bis zu etwa einer Sekunde verzögert. Die gespeicherte Uhrzeit ist trotzdem die des Ereignisses.
+A press shows up after about a second at most. The logged time is still that of the event itself.
 
-Alle Protokolle liegen in `C:\ProgramData\PowerLog`:
+## Log files
 
-| Datei | Inhalt |
+All logs are in `C:\ProgramData\PowerLog`:
+
+| File | Content |
 |---|---|
-| `events.jsonl` | Tastendrücke, eine Zeile pro Druck |
-| `dienst.jsonl` | Start und Stopp des Dienstes, Fehler, verlorene Ereignisse |
-| `unbekannt.jsonl` | ähnliche Ereignisse, die nicht als Druck gezählt wurden |
+| `events.jsonl` | Button presses, one line each |
+| `service.jsonl` | Service starts and stops, errors, lost events |
+| `unknown.jsonl` | Similar events that were not counted as a press |
 
-## Deinstallieren
+Before version 0.6.0 the last two were called `dienst.jsonl` and `unbekannt.jsonl`. `install` renames them.
 
-PowerShell **als Administrator**:
+## Uninstall
+
+In PowerShell **as administrator**:
 
 ```powershell
 & "C:\Program Files\PowerLog\powerlog.exe" uninstall
 Remove-Item -Recurse "C:\Program Files\PowerLog"
 ```
 
-Die Protokolle bleiben erhalten. Wer sie auch löschen will (nicht rückgängig zu machen):
+The logs stay. To delete them too (this cannot be undone):
 
 ```powershell
 Remove-Item -Recurse "C:\ProgramData\PowerLog"
 ```
 
-Danach bei Bedarf den Netzschalter wieder auf die alte Einstellung stellen.
+## No presses detected?
 
-## Es werden keine Drücke erkannt?
-
-1. `status` ausführen und die Warnungen lesen.
-2. Prüfen, ob der Netzschalter auf „Nichts unternehmen“ steht.
-3. Den geführten Test starten (als Administrator, etwa 6 Minuten):
+1. Run `status` and read the warnings.
+2. Check that the power button is set to "Do nothing" or "Shut down".
+3. Set it to "Do nothing" and start the guided test (as administrator, about 6 minutes):
 
    ```powershell
    & "C:\Program Files\PowerLog\powerlog.exe" diagnose
    ```
 
-   Er zeigt, ob und wie dieser PC den Tastendruck meldet. Manche Geräte melden ihn anders, dort funktioniert PowerLog nicht.
+   It shows whether and how this PC reports the button. Some devices report it differently, and PowerLog does not work there.
 
-## Grenzen
+## Limits
 
-- Nicht erfasst werden Drücke, während der PC aus, im Standby oder abgestürzt ist.
-- Fällt direkt nach einem Druck der Strom aus, kann der Eintrag dafür fehlen.
-- Das Ereignis nennt den Taster nicht. Eine andere Taste oder Windows-Funktion mit demselben Muster würde mitgezählt.
+- Presses while the PC is off, asleep or crashed are not logged. That includes the press that turns it on.
+- If the power fails right after a press, its entry may be missing.
+- The event does not name the button. Another key or Windows function that causes the same pattern would be counted too.
 
-## Selbst bauen
+## Build it yourself
 
-Benötigt [Rust](https://rustup.rs) (MSVC) und die Visual Studio C++ Build Tools:
+You need [Rust](https://rustup.rs) (MSVC) and the Visual Studio C++ Build Tools:
 
 ```powershell
 git clone https://github.com/zeller-lorenz/powerlog
@@ -121,10 +129,10 @@ cd powerlog
 cargo build --release
 ```
 
-Ergebnis: `target\release\powerlog.exe`
+The result is `target\release\powerlog.exe`.
 
-Technische Einzelheiten: [docs/technical.md](docs/technical.md) (Englisch)
+Technical details: [docs/technical.md](docs/technical.md)
 
-## Lizenz
+## License
 
 [MIT](LICENSE)

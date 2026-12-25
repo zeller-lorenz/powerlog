@@ -16,6 +16,9 @@ use windows_sys::Win32::System::Console::{
     STD_INPUT_HANDLE,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
@@ -24,6 +27,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+use windows_sys::Win32::Globalization::{SetProcessPreferredUILanguages, MUI_LANGUAGE_NAME};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath};
@@ -306,6 +310,18 @@ pub fn ask(prompt: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- Windows version, folders
 
+/// Error texts from Windows in English, if this Windows has them; otherwise in its own language.
+pub fn english_messages() {
+    let list: Vec<u16> = "en-US\0\0".encode_utf16().collect();
+    unsafe { SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, list.as_ptr(), null_mut()) };
+}
+
+/// Must run first in main(): covers the delay-loaded DLLs from .cargo/config.toml and everything
+/// they load in turn.
+pub fn only_system_dlls() {
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
 fn reg_read(name: &str, kind: u32, out: *mut core::ffi::c_void, size: u32) -> bool {
     let key = wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
     let (val, mut n) = (wide(name), size);
@@ -331,7 +347,7 @@ fn known_folder(id: &GUID) -> Result<PathBuf, String> {
         let s = from_pwstr(p);
         CoTaskMemFree(p as *const _);
         if r < 0 || s.is_empty() {
-            return Err(format!("Systemordner nicht gefunden (0x{r:08X})"));
+            return Err(format!("System folder not found (0x{r:08X})"));
         }
         Ok(PathBuf::from(s))
     }

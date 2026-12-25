@@ -63,7 +63,7 @@ pub fn run(path: &Path) -> i32 {
     match std::fs::write(path, json) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("Bericht lässt sich nicht speichern: {e}");
+            eprintln!("Cannot save the report: {e}");
             1
         }
     }
