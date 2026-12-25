@@ -1,0 +1,537 @@
+//! The Windows service: running under the service manager, `run`, `install` and `uninstall`.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::System::Services::*;
+
+use crate::engine::{self, In, Writer};
+use crate::win::*;
+use crate::{etw, status};
+
+pub const NAME: &str = "PowerLog";
+/// Argument with which the service manager starts the EXE.
+pub const ARG: &str = "service";
+pub const INSTALLED: &str = "installation.json";
+const EXE: &str = "powerlog.exe";
+/// Standard right DELETE; windows-sys files it under the file system constants.
+const DELETE: u32 = 0x0001_0000;
+
+// ---------------------------------------------------------------- under the service manager
+
+static STOP: OnceLock<Sender<In>> = OnceLock::new();
+static HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+fn report(state: u32, wait_ms: u32, error: u32) {
+    let accepted = if state == SERVICE_RUNNING {
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+    } else {
+        0
+    };
+    let s = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: accepted,
+        dwWin32ExitCode: error,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: wait_ms,
+    };
+    unsafe { SetServiceStatus(HANDLE.load(Ordering::SeqCst), &s) };
+}
+
+unsafe extern "system" fn on_control(
+    control: u32,
+    _: u32,
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u32 {
+    let reason = match control {
+        SERVICE_CONTROL_STOP => "stop_requested",
+        SERVICE_CONTROL_SHUTDOWN => "windows_shutdown",
+        SERVICE_CONTROL_INTERROGATE => return NO_ERROR,
+        _ => return ERROR_CALL_NOT_IMPLEMENTED,
+    };
+    report(SERVICE_STOP_PENDING, 15_000, 0);
+    if let Some(tx) = STOP.get() {
+        let _ = tx.send(In::Stop(reason));
+    }
+    NO_ERROR
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
+    let name = wide(NAME);
+    let (tx, rx) = channel();
+    let _ = STOP.set(tx.clone());
+    let h = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(on_control), null());
+    if h.is_null() {
+        return;
+    }
+    HANDLE.store(h, Ordering::SeqCst);
+    // A dead thread in a living process would go unnoticed. Ending the process makes the
+    // service manager start it again.
+    std::panic::set_hook(Box::new(|_| std::process::abort()));
+    report(SERVICE_START_PENDING, 10_000, 0);
+    let opened = data_dir()
+        .map_err(|_| ERROR_PATH_NOT_FOUND)
+        .and_then(|d| match Writer::open(&d, false) {
+            Ok(w) => Ok((d, w)),
+            Err(e) => Err(e.raw_os_error().map_or(ERROR_WRITE_FAULT, |c| c as u32)),
+        });
+    match opened {
+        Ok((dir, mut w)) => {
+            report(SERVICE_RUNNING, 0, 0);
+            engine::run(&dir, "service", &tx, &rx, &mut w);
+            drop(w);
+            report(SERVICE_STOPPED, 0, 0);
+        }
+        // With an error code, the service manager applies the restart rule.
+        Err(code) => report(SERVICE_STOPPED, 0, code),
+    }
+}
+
+pub fn run_as_service() -> i32 {
+    let mut name = wide(NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: null_mut(), lpServiceProc: None },
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        eprintln!("\"{ARG}\" ruft nur der Windows-Dienstmanager auf. Zum Testen: powerlog run");
+        return 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------- run
+
+fn need_admin(command: &str) -> bool {
+    if is_elevated() {
+        return false;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| EXE.into());
+    eprintln!("Dafür sind Administratorrechte nötig. In einem Terminal als Administrator:");
+    eprintln!("  & \"{}\" {command}", exe.display());
+    true
+}
+
+fn fail(what: &str, e: impl std::fmt::Display) -> i32 {
+    eprintln!("FEHLER: {what}: {e}");
+    1
+}
+
+pub fn run_console() -> i32 {
+    if need_admin("run") {
+        return 1;
+    }
+    let dir = match data_dir() {
+        Ok(d) => d,
+        Err(e) => return fail("Datenordner", e),
+    };
+    let mut w = match Writer::open(&dir, true) {
+        Ok(w) => w,
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+            eprintln!("Ein anderer PowerLog schreibt gerade in {}, vermutlich der Dienst.", dir.display());
+            eprintln!("Für den Test in der Konsole zuerst: Stop-Service {NAME}");
+            return 1;
+        }
+        Err(e) => return fail("Protokolle öffnen", e),
+    };
+    catch_ctrl_c();
+    let _quick = NoQuickEdit::new();
+    println!("PowerLog läuft in der Konsole. Es schreibt in dieselben Dateien wie der Dienst:");
+    println!("  {}", dir.display());
+    println!("Beenden mit Strg+C.\n");
+    let (tx, rx) = channel();
+    let t = tx.clone();
+    std::thread::spawn(move || {
+        while !aborted() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = t.send(In::Stop("console_closed"));
+    });
+    engine::run(&dir, "console", &tx, &rx, &mut w);
+    mark_clean();
+    0
+}
+
+// ---------------------------------------------------------------- service manager access
+
+pub struct Sc(SC_HANDLE);
+
+impl Drop for Sc {
+    fn drop(&mut self) {
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+fn checked(h: SC_HANDLE) -> Result<Sc, u32> {
+    if h.is_null() {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(Sc(h))
+    }
+}
+
+fn ok(r: i32) -> Result<(), u32> {
+    if r == 0 {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(())
+    }
+}
+
+fn manager(access: u32) -> Result<Sc, u32> {
+    checked(unsafe { OpenSCManagerW(null(), null(), access) })
+}
+
+/// `None` if the service is not installed.
+fn open(access: u32) -> Result<Option<Sc>, u32> {
+    let m = manager(SC_MANAGER_CONNECT)?;
+    match checked(unsafe { OpenServiceW(m.0, wide(NAME).as_ptr(), access) }) {
+        Ok(s) => Ok(Some(s)),
+        Err(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Sc {
+    fn query(&self) -> Result<SERVICE_STATUS_PROCESS, u32> {
+        unsafe {
+            let mut s: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut n = 0;
+            let size = std::mem::size_of_val(&s) as u32;
+            ok(QueryServiceStatusEx(self.0, SC_STATUS_PROCESS_INFO, &mut s as *mut _ as *mut u8, size, &mut n))?;
+            Ok(s)
+        }
+    }
+
+    fn wait_for(&self, state: u32, limit: Duration) -> Result<(), String> {
+        let t = Instant::now();
+        loop {
+            let s = self.query().map_err(err_text)?;
+            if s.dwCurrentState == state {
+                return Ok(());
+            }
+            if state == SERVICE_RUNNING && s.dwCurrentState == SERVICE_STOPPED {
+                return Err(format!("beendet mit Fehler {}: {}", s.dwWin32ExitCode, err_text(s.dwWin32ExitCode)));
+            }
+            if t.elapsed() > limit {
+                return Err("Zeit abgelaufen".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        let mut s: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        match ok(unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut s) }) {
+            Ok(()) | Err(ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => {}
+            Err(ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
+            Err(e) => return Err(err_text(e)),
+        }
+        self.wait_for(SERVICE_STOPPED, Duration::from_secs(30))
+    }
+
+    fn start(&self) -> Result<(), String> {
+        match ok(unsafe { StartServiceW(self.0, 0, null()) }) {
+            Ok(()) | Err(ERROR_SERVICE_ALREADY_RUNNING) => {}
+            Err(e) => return Err(err_text(e)),
+        }
+        self.wait_for(SERVICE_RUNNING, Duration::from_secs(20))
+    }
+
+    fn set(&self, what: u32, info: *const c_void) -> Result<(), u32> {
+        ok(unsafe { ChangeServiceConfig2W(self.0, what, info) })
+    }
+
+    /// Description, no delayed start, restart after errors.
+    fn configure(&self) -> Result<(), u32> {
+        let mut text = wide("Protokolliert jeden Druck auf den Netzschalter dieses PCs.");
+        let d = SERVICE_DESCRIPTIONW { lpDescription: text.as_mut_ptr() };
+        self.set(SERVICE_CONFIG_DESCRIPTION, &d as *const _ as *const c_void)?;
+        let d = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: 0 };
+        self.set(SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &d as *const _ as *const c_void)?;
+        let restart = |ms| SC_ACTION { Type: SC_ACTION_RESTART, Delay: ms };
+        // Windows repeats the last entry for all further errors.
+        let mut actions = [restart(1_000), restart(5_000), restart(60_000)];
+        let f = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: null_mut(),
+            lpCommand: null_mut(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        self.set(SERVICE_CONFIG_FAILURE_ACTIONS, &f as *const _ as *const c_void)?;
+        // Also when the service ends itself with an error code, not only after a crash.
+        let f = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+        self.set(SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &f as *const _ as *const c_void)
+    }
+}
+
+pub enum State {
+    Missing,
+    Running(u32),
+    Other(&'static str),
+}
+
+pub fn state() -> Result<State, String> {
+    let Some(s) = open(SERVICE_QUERY_STATUS).map_err(err_text)? else {
+        return Ok(State::Missing);
+    };
+    let q = s.query().map_err(err_text)?;
+    Ok(match q.dwCurrentState {
+        SERVICE_RUNNING => State::Running(q.dwProcessId),
+        SERVICE_STOPPED => State::Other("beendet"),
+        SERVICE_START_PENDING => State::Other("startet gerade"),
+        SERVICE_STOP_PENDING => State::Other("wird gerade beendet"),
+        _ => State::Other("angehalten"),
+    })
+}
+
+// ---------------------------------------------------------------- install, uninstall
+
+/// Only SYSTEM and administrators may write here, everyone may read. By default every user may
+/// create files in ProgramData, and a service running as SYSTEM must not trust those.
+fn protect(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("ist kein normaler Ordner".into());
+    }
+    let sddl = wide("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)");
+    unsafe {
+        let mut sd: *mut c_void = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) == 0 {
+            return Err(last_err());
+        }
+        let (mut dacl, mut owner): (*mut ACL, _) = (null_mut(), null_mut());
+        let (mut present, mut defaulted) = (0, 0);
+        GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+        GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted);
+        let r = if present == 0 || dacl.is_null() || owner.is_null() {
+            ERROR_INVALID_SECURITY_DESCR
+        } else {
+            SetNamedSecurityInfoW(
+                wide(&dir.to_string_lossy()).as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                null_mut(),
+                dacl,
+                null(),
+            )
+        };
+        LocalFree(sd);
+        if r != 0 {
+            return Err(err_text(r));
+        }
+    }
+    Ok(())
+}
+
+/// The process may live on for a moment after the service has reported "stopped".
+fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    let t = Instant::now();
+    loop {
+        match f() {
+            Err(e) if t.elapsed() < Duration::from_secs(10)
+                && matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) =>
+            {
+                std::thread::sleep(Duration::from_millis(200))
+            }
+            r => return r,
+        }
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+pub fn install() -> i32 {
+    if cfg!(debug_assertions) {
+        eprintln!("Das ist ein Debug-Build. Bitte die Release-EXE aus target\\release verwenden.");
+        return 1;
+    }
+    if need_admin("install") {
+        return 1;
+    }
+    match try_install() {
+        Ok(()) => {
+            println!("\nOb der Dienst Drücke erkennt, zeigt erst Ihr Test am Taster.\n");
+            // The session starts right after the service reports "running".
+            std::thread::sleep(Duration::from_secs(2));
+            status::run();
+            0
+        }
+        Err(e) => {
+            eprintln!("FEHLER: {e}");
+            1
+        }
+    }
+}
+
+fn try_install() -> Result<(), String> {
+    let step = |what: &'static str| move |e: String| format!("{what}: {e}");
+    let io = |what: &'static str| move |e: std::io::Error| format!("{what}: {e}");
+    let sc = |what: &'static str| move |e: u32| format!("{what}: {} (Fehler {e})", err_text(e));
+
+    let data = data_dir()?;
+    std::fs::create_dir_all(&data).map_err(io("Datenordner anlegen"))?;
+    protect(&data).map_err(step("Datenordner absichern"))?;
+    println!("Datenordner abgesichert: {}", data.display());
+
+    let dir = program_dir()?;
+    let target: PathBuf = dir.join(EXE);
+    let source = std::env::current_exe().map_err(io("Eigene EXE finden"))?;
+    let in_place = same_file(&source, &target);
+    let fresh = dir.join("powerlog.exe.neu");
+    if !in_place {
+        std::fs::create_dir_all(&dir).map_err(io("Programmordner anlegen"))?;
+        std::fs::copy(&source, &fresh).map_err(io("EXE kopieren"))?;
+    }
+
+    let access = SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP;
+    let old = open(access).map_err(sc("Dienst öffnen"))?;
+    if let Some(s) = &old {
+        s.stop().map_err(step("Laufenden Dienst beenden"))?;
+        println!("Vorhandener Dienst beendet, wird aktualisiert");
+    }
+    if !in_place {
+        if let Err(e) = patiently(|| std::fs::rename(&fresh, &target)) {
+            let _ = std::fs::remove_file(&fresh);
+            if let Some(s) = &old {
+                let _ = s.start(); // better the old version than none
+            }
+            return Err(format!("EXE ersetzen: {e}"));
+        }
+        println!("Kopiert nach {}", target.display());
+    }
+
+    let (name, title) = (wide(NAME), wide("PowerLog"));
+    let command = wide(&format!("\"{}\" {ARG}", target.display()));
+    let service = match old {
+        Some(s) => {
+            ok(unsafe {
+                ChangeServiceConfigW(
+                    s.0,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    command.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    wide("LocalSystem").as_ptr(),
+                    null(),
+                    title.as_ptr(),
+                )
+            })
+            .map_err(sc("Dienst ändern"))?;
+            s
+        }
+        None => {
+            let m = manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).map_err(sc("Dienstmanager"))?;
+            checked(unsafe {
+                CreateServiceW(
+                    m.0,
+                    name.as_ptr(),
+                    title.as_ptr(),
+                    access,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    command.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(), // LocalSystem
+                    null(),
+                )
+            })
+            .map_err(sc("Dienst anlegen"))?
+        }
+    };
+    service.configure().map_err(sc("Dienst einstellen"))?;
+    println!("Dienst \"{NAME}\" eingerichtet: LocalSystem, automatischer Start, Neustart bei Fehlern");
+
+    let build = windows_build().ok_or("Windows-Build ist nicht lesbar")?;
+    let info = format!(
+        "{{\"time\":{},\"version\":\"{}\",\"windows_build\":{}}}\n",
+        js(&fmt_time(now())),
+        env!("CARGO_PKG_VERSION"),
+        js(&build)
+    );
+    std::fs::write(data.join(INSTALLED), info).map_err(io("Installationsdaten speichern"))?;
+    println!("Windows-Build {build} als Vergleichswert gespeichert");
+
+    service.start().map_err(step("Dienst starten"))?;
+    println!("Dienst gestartet");
+    Ok(())
+}
+
+pub fn uninstall() -> i32 {
+    if need_admin("uninstall") {
+        return 1;
+    }
+    let mut code = 0;
+    match open(SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE) {
+        Ok(Some(s)) => {
+            if let Err(e) = s.stop() {
+                return fail("Dienst beenden", e);
+            }
+            if let Err(e) = ok(unsafe { DeleteService(s.0) }) {
+                return fail("Dienst entfernen", err_text(e));
+            }
+            println!("Dienst beendet und entfernt");
+        }
+        Ok(None) => println!("Der Dienst war nicht installiert"),
+        Err(e) => return fail("Dienst öffnen", err_text(e)),
+    }
+    // Only left over if the service had crashed. `run` uses the same name and holds the log open.
+    if etw::exists(&etw::SERVICE) == Ok(true) {
+        let in_use = data_dir().is_ok_and(|d| {
+            d.join(engine::PRESSES).exists()
+                && std::fs::OpenOptions::new().write(true).open(d.join(engine::PRESSES)).is_err()
+        });
+        if in_use {
+            println!("ETW-Sitzung bleibt: PowerLog läuft noch in einer Konsole");
+        } else if etw::stop_by_name(&etw::SERVICE) == 0 {
+            println!("Übrig gebliebene ETW-Sitzung beendet");
+        }
+    }
+    if let Ok(dir) = program_dir() {
+        let exe = dir.join(EXE);
+        if std::env::current_exe().is_ok_and(|me| same_file(&me, &exe)) {
+            println!("Die laufende EXE kann sich nicht selbst löschen. Danach bitte ausführen:");
+            println!("  Remove-Item -Recurse -LiteralPath \"{}\"", dir.display());
+        } else if exe.exists() {
+            match patiently(|| std::fs::remove_file(&exe)) {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&dir); // only if nothing else is in it
+                    println!("Gelöscht: {}", exe.display());
+                }
+                Err(e) => code = fail("EXE löschen", e),
+            }
+        }
+    }
+    if let Ok(d) = data_dir() {
+        let _ = std::fs::remove_file(d.join(INSTALLED));
+        println!("Die Protokolle bleiben in {}", d.display());
+    }
+    code
+}
