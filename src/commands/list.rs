@@ -2,8 +2,8 @@
 
 use std::io::Write;
 
-use crate::engine::PRESSES;
-use crate::journal::{lines, value};
+use crate::service::engine::PRESSES;
+use crate::service::journal::{lines, value};
 use crate::win::data_dir;
 
 /// One line of events.jsonl as a table row. The time stays as it was logged, including its zone.

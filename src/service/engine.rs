@@ -6,10 +6,9 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use crate::etw::{self, Decoder, Lost, RawEvent, Session, Signal};
-use crate::journal::{self, Journal};
-use crate::press;
-use crate::record::json_fields;
+use crate::etw::{self, json_fields, Decoder, Lost, RawEvent, Session, Signal};
+use crate::service::journal::{self, Journal};
+use crate::service::press;
 use crate::win::{err_text, fmt_time, guid_eq, hex, js, now};
 
 pub const PRESSES: &str = "events.jsonl";
@@ -279,20 +278,20 @@ pub fn run(dir: &Path, mode: &str, tx: &Sender<In>, rx: &Receiver<In>, w: &mut W
 mod tests {
     use super::*;
     use crate::etw::{Decoded, Field};
-    use crate::journal::{last_number, lines, value};
+    use crate::service::journal::{last_number, lines, value};
     use crate::win::guid_str;
     use std::path::PathBuf;
     use windows_sys::Win32::System::Diagnostics::Etw::{EVENT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER};
 
     /// All 17 events with ID 555 of the test at the real button, unchanged from the raw data.
-    const REAL: &str = include_str!("testdata/presses_555.jsonl");
+    const REAL: &str = include_str!("../testdata/presses_555.jsonl");
     /// Three events of the noise that the ID filter must keep out, from the same file.
-    const NOISE: &str = include_str!("testdata/noise_557.jsonl");
+    const NOISE: &str = include_str!("../testdata/noise_557.jsonl");
 
     /// The press at the real button with the setting "shut down", from unknown.jsonl.
-    const REAL_SHUTDOWN: &str = include_str!("testdata/press_shutdown_555.jsonl");
+    const REAL_SHUTDOWN: &str = include_str!("../testdata/press_shutdown_555.jsonl");
     /// Two shutdowns that Windows itself carried out through winlogon.exe, from the same file.
-    const NOT_THE_BUTTON: &str = include_str!("testdata/start_menu_shutdown_555.jsonl");
+    const NOT_THE_BUTTON: &str = include_str!("../testdata/start_menu_shutdown_555.jsonl");
 
     fn raw(line: &str) -> RawEvent {
         let num = |k| value(line, k).unwrap().parse::<i64>().unwrap();

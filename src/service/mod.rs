@@ -1,5 +1,9 @@
 //! The Windows service: running under the service manager, `run`, `install` and `uninstall`.
 
+pub mod engine;
+pub mod journal;
+pub mod press;
+
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
@@ -24,9 +28,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Services::*;
 
-use crate::engine::{self, In, Writer};
+use crate::commands::status;
+use crate::etw;
 use crate::win::*;
-use crate::{etw, status};
+use engine::{In, Writer};
 
 pub const NAME: &str = "PowerLog";
 /// Argument with which the service manager starts the EXE.

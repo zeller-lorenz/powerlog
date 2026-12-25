@@ -6,7 +6,8 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use crate::win::js;
-use crate::{etw, hid, inventory, syslog};
+use crate::diagnose::{hid, syslog};
+use crate::{etw, inventory};
 
 pub fn run(path: &Path) -> i32 {
     let mut steps: Vec<(&str, bool, String)> = Vec::new();

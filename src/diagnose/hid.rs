@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use crate::record::Msg;
+use crate::diagnose::record::Msg;
 use crate::win::{err_text, from_pwstr, last_err, now, wide};
 
 #[derive(Clone)]

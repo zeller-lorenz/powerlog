@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use crate::analysis::{Source, Tally};
-use crate::etw::{Decoder, Field, RawEvent, KERNEL_POWER};
+use crate::diagnose::analysis::{Source, Tally};
+use crate::etw::{json_fields, Decoder, Field, RawEvent, KERNEL_POWER};
 use crate::win::{fmt_time, guid_eq, guid_str, hex, js};
-use crate::{hid, syslog};
+use crate::diagnose::{hid, syslog};
 
 pub enum Msg {
     Etw(RawEvent),
@@ -29,11 +29,6 @@ pub struct Recording {
     /// "System" entries that could not be interpreted (they are still in the raw file).
     pub sys_unreadable: u64,
     pub write_error: Option<String>,
-}
-
-pub fn json_fields(f: &[Field]) -> String {
-    let v: Vec<String> = f.iter().map(|f| format!("{}:{}", js(&f.name), js(&f.value))).collect();
-    format!("{{{}}}", v.join(","))
 }
 
 pub fn run(rx: Receiver<Msg>, path: &Path) -> Recording {

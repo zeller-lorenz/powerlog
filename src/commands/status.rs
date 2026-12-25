@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-use crate::engine::{PRESSES, SERVICE, UNKNOWN};
+use crate::service::engine::{PRESSES, SERVICE, UNKNOWN};
 use crate::inventory::{action_name, power_button_setting, Setting};
-use crate::journal::{lines, value};
-use crate::press::TESTED_SETTINGS;
+use crate::service::journal::{lines, value};
+use crate::service::press::TESTED_SETTINGS;
 use crate::service::{state, State, INSTALLED};
 use crate::win::{data_dir, windows_build};
 use crate::etw;

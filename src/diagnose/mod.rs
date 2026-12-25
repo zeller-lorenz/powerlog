@@ -1,5 +1,12 @@
 //! `powerlog diagnose`: inventory, guided test at the real button, result table.
 
+mod analysis;
+mod hid;
+mod picture;
+mod record;
+pub mod selftest;
+mod syslog;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -7,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Diagnostics::Debug::Beep;
 
-use crate::analysis::{rank, Phase, Score, Source, Window};
-use crate::record::{Msg, Recording};
+use analysis::{rank, Phase, Score, Source, Window};
+use record::{Msg, Recording};
 use crate::win::*;
-use crate::{etw, hid, inventory, record, syslog};
+use crate::{etw, inventory};
 
 const SINGLE_PRESSES: u32 = 10;
 const SINGLE_SLOT: Duration = Duration::from_secs(6);
@@ -86,7 +93,7 @@ fn show_inventory(out: &mut Out) -> (Vec<hid::Device>, inventory::Setting, Vec<e
 pub fn screenshot(path: &Path) -> i32 {
     let mut out = Out(String::new());
     show_inventory(&mut out);
-    match crate::picture::save(&out.0, path) {
+    match picture::save(&out.0, path) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("Cannot save the picture: {e}");

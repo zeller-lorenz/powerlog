@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use windows_sys::Win32::System::EventLog::*;
 
 use crate::etw::Field;
-use crate::record::Msg;
+use crate::diagnose::record::Msg;
 use crate::win::{from_wide, last_err, wide};
 
 struct Ctx {

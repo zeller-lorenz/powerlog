@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Etw::*;
 
-use crate::win::{err_text, from_pwstr, guid_eq, wide};
+use crate::win::{err_text, from_pwstr, guid_eq, js, wide};
 
 pub const KERNEL_POWER: GUID = GUID::from_u128(0x331c3b3a_2005_44c2_ac5e_77220c37d6b4);
 /// Windows inserts events of this provider into a real-time stream when it had to drop some.
@@ -327,6 +327,11 @@ pub struct Field {
     pub name: String,
     pub value: String,
     pub number: bool,
+}
+
+pub fn json_fields(f: &[Field]) -> String {
+    let v: Vec<String> = f.iter().map(|f| format!("{}:{}", js(&f.name), js(&f.value))).collect();
+    format!("{{{}}}", v.join(","))
 }
 
 /// TRACE_EVENT_INFO in an 8-byte aligned buffer.

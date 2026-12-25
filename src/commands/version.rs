@@ -1,6 +1,6 @@
 //! `powerlog version`: this EXE and the installed one can differ, so both are shown.
 
-use crate::journal::{lines, value};
+use crate::service::journal::{lines, value};
 use crate::service::INSTALLED;
 use crate::win::data_dir;
 

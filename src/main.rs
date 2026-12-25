@@ -1,20 +1,12 @@
-mod analysis;
+mod commands;
 mod diagnose;
-mod engine;
 mod etw;
-mod hid;
 mod inventory;
-mod journal;
-mod list;
-mod picture;
-mod press;
-mod record;
-mod selftest;
 mod service;
-mod status;
-mod syslog;
-mod version;
 mod win;
+
+use commands::{list, status, version};
+use diagnose::selftest;
 
 const HELP: &str = "PowerLog
 
