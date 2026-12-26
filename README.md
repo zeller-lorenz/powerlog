@@ -9,15 +9,15 @@ A Windows service that logs every short press of your PC's power button with dat
      3  2026-12-25  12:56:36.227  +01:00
 ```
 
-> **Tested on exactly one PC** (Windows 11, build 26300.10251). PowerLog relies on an internal Windows event that Microsoft makes no promises about. Check it with your own power button after installing and after Windows updates.
+> **Tested on one PC with Windows 11** (build 26300.10251) **and in one virtual machine with Windows 10** (22H2, build 19045.3803), not yet with a real button on Windows 10. PowerLog relies on an internal Windows event that Microsoft makes no promises about. Check it with your own power button after installing and after Windows updates.
 
 ## Requirements
 
-- Windows 11 (x64)
+- Windows 10 or 11 (x64)
 - Administrator rights to install and uninstall
 - The power button set to **"Do nothing"** or **"Shut down"**: Control Panel → Power Options → "Choose what the power buttons do". On laptops, set it for battery operation too.
 
-PowerLog never changes this setting. Sleep, hibernate and "Turn off the display" are untested, and `status` warns about them.
+PowerLog never changes this setting. On Windows 10, "Sleep" and "Turn off the display" were counted in the virtual machine too. Hibernate is untested everywhere, the other two on Windows 11; `status` warns about untested settings.
 
 ## Install
 

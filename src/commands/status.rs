@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::service::engine::{PRESSES, SERVICE, UNKNOWN};
 use crate::inventory::{action_name, power_button_setting, Setting};
 use crate::service::journal::{lines, value};
-use crate::service::press::TESTED_SETTINGS;
+use crate::service::press;
 use crate::service::{state, State, INSTALLED};
 use crate::win::{data_dir, windows_build};
 use crate::etw;
@@ -169,10 +169,10 @@ fn show(dir: &Path) -> Vec<String> {
 
     let set = power_button_setting();
     row("Power button", action_name(set.active()));
-    let tested = |v: Option<u32>| v.is_some_and(|v| TESTED_SETTINGS.contains(&v));
+    let tested = |v: Option<u32>| v.is_some_and(|v| press::tested(v, build.as_deref()));
     if !tested(set.active()) {
         warn.push(format!(
-            "The power button is set to \"{}\". Only \"Do nothing\" and \"Shut down\" are tested; with other settings presses may not be counted.",
+            "The power button is set to \"{}\". PowerLog is not tested with that; presses may not be counted. \"Do nothing\" and \"Shut down\" work.",
             action_name(set.active())
         ));
     } else if Setting::has_battery() && !tested(set.dc) {
@@ -205,6 +205,14 @@ mod tests {
         assert_eq!(summarize(&l), Summary { session: true, ..Summary::default() });
         l.extend(log(&["\"SERVICE_STOPPED\""]));
         assert!(!summarize(&l).session);
+    }
+
+    #[test]
+    fn tested_settings_depend_on_the_windows_version() {
+        let all = |b| (0..5).filter(|s| press::tested(*s, b)).collect::<Vec<_>>();
+        assert_eq!(all(Some("19045.3803")), [0, 1, 3, 4]);
+        assert_eq!(all(Some("26300.10251")), [0, 3]);
+        assert_eq!(all(None), [0, 3]);
     }
 
     #[test]

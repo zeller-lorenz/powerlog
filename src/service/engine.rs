@@ -293,6 +293,11 @@ mod tests {
     /// Two shutdowns that Windows itself carried out through winlogon.exe, from the same file.
     const NOT_THE_BUTTON: &str = include_str!("../testdata/start_menu_shutdown_555.jsonl");
 
+    /// Presses in a Windows 10 VM: do nothing, shut down, turn off the display, sleep.
+    const WIN10: &str = include_str!("../testdata/win10_presses_555.jsonl");
+    /// What Windows 10 sends by itself about 4 s after the press that puts it to sleep.
+    const WIN10_FOLLOWUP: &str = include_str!("../testdata/win10_sleep_followup_555.jsonl");
+
     fn raw(line: &str) -> RawEvent {
         let num = |k| value(line, k).unwrap().parse::<i64>().unwrap();
         let mut h: EVENT_HEADER = unsafe { std::mem::zeroed() };
@@ -422,6 +427,45 @@ mod tests {
         assert_eq!(d.read(PRESSES).len(), 1);
         assert_eq!(d.read(UNKNOWN).len(), 2);
         assert!(d.read(UNKNOWN).iter().all(|l| l.contains("winlogon.exe")));
+    }
+
+    #[test]
+    fn windows_10_presses_count_and_the_sleep_followup_does_not() {
+        assert_eq!((WIN10.lines().count(), WIN10_FOLLOWUP.lines().count()), (4, 1));
+        let d = Dir::new("win10");
+        let mut w = Writer::open(&d.0, false).unwrap();
+        for l in WIN10.lines().chain(WIN10_FOLLOWUP.lines()) {
+            w.event(&raw(l));
+        }
+        assert_eq!(d.read(PRESSES).len(), 4);
+        let u = d.read(UNKNOWN);
+        assert_eq!(u.len(), 1);
+        assert!(u[0].contains("\"mismatch\":[\"PowerActionFlags\"]"), "{}", u[0]);
+    }
+
+    #[test]
+    fn every_field_of_the_windows_10_pattern_is_required() {
+        let l = WIN10.lines().next().unwrap();
+        for (name, other) in [
+            ("Reason", "4"),
+            ("TriggerFlags", "0xA3"),
+            ("PowerAction", "3"),
+            ("PowerActionFlags", "0xB"),
+            ("MinState", "6"),
+        ] {
+            let mut d = recorded(l);
+            d.fields.iter_mut().find(|f| f.name == name).unwrap().value = other.into();
+            assert_eq!(press::mismatches(&raw(l).header, &d), [name]);
+            d.fields.retain(|f| f.name != name);
+            assert_eq!(press::mismatches(&raw(l).header, &d), [name]);
+        }
+        let mut e = raw(l);
+        e.header.ProcessId = 5000;
+        assert_eq!(press::mismatches(&e.header, &recorded(l)), ["ProcessId"]);
+        // Version 1 still needs the requester.
+        e = raw(l);
+        e.header.EventDescriptor.Version = 1;
+        assert!(press::mismatches(&e.header, &recorded(l)).contains(&"RequesterName".to_string()));
     }
 
     #[test]

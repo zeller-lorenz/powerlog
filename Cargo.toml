@@ -1,6 +1,6 @@
 [package]
 name = "powerlog"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Windows service that logs presses of the physical power button"
 license = "MIT"

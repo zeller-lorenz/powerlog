@@ -1,10 +1,12 @@
 # PowerLog: technical details
 
-Windows 11 x64 service that logs every press of this PC's physical power button.
+Windows 10 and 11 x64 service that logs every press of this PC's physical power button.
 
 User guide: [README](../README.md)
 
 **Status:** the pattern below was found with `diagnose` on 2026-12-25 on one PC (Windows 11 build 26300.10251). The installed service then logged 16 of 16 real presses there: single, fast and on the lock screen. The pattern for the setting "Shut down" was added in 0.4.0 after a real press and confirmed with a second one.
+
+The pattern for Windows 10 was added in 0.6.1. It comes from a VirtualBox VM (Windows 10 22H2, build 19045.3803) with a simulated ACPI button and is not yet confirmed at a real one.
 
 ## Commands
 
@@ -22,6 +24,8 @@ The service runs as LocalSystem, starts automatically (not delayed) and is resta
 
 ## What counts as a press
 
+### Windows 11 (event version 1)
+
 ETW provider Microsoft-Windows-Kernel-Power, event 555 `ExecutePowerAction`, level 4, keyword 0x4, with Reason=0, TriggerFlags=0x83, PowerActionFlags=0, MinState=4, RequesterName=System. PowerAction depends on what the power button is set to do:
 
 | Setting | PowerAction | Counted |
@@ -31,6 +35,22 @@ ETW provider Microsoft-Windows-Kernel-Power, event 555 `ExecutePowerAction`, lev
 | Sleep, Hibernate, Turn off the display | untested | no, any other value goes to `unknown.jsonl` |
 
 A shutdown from the start menu is requested by winlogon.exe with other values and is not counted. After a press that shuts the PC down, Windows sends that second event as well. Nothing is debounced.
+
+### Windows 10 (event version 0)
+
+The same event without RequesterName: Reason=0, TriggerFlags=0x80 (0x83 is accepted too), PowerActionFlags=0, MinState=2 to 5, sent by process 4 (System). Only MinState=2 was recorded; the range assumes that it depends on the sleep states the PC supports.
+
+| Setting | PowerAction | Counted |
+|---|---|---|
+| Do nothing | 0 | yes |
+| Sleep | 2 | yes |
+| Shut down | 6 | yes |
+| Turn off the display | 8 | yes |
+| Hibernate | not recorded | no |
+
+About 4 seconds after a press that starts sleep, Windows sends a second event with PowerActionFlags=0x80000000. It is not counted.
+
+### Filter
 
 The session asks Windows for event 555 only. If other IDs arrive anyway, PowerLog drops them and logs `FILTER_INEFFECTIVE`.
 
@@ -72,6 +92,12 @@ Saved in `%ProgramData%\PowerLog\diagnose-<date>\` (change with `--out FOLDER`):
 - `report.txt`: table and verdict
 - `raw.jsonl`: every event received, including raw bytes
 - `manifest.txt`: this PC's Kernel-Power event definitions
+
+## Test in a virtual machine
+
+`tests/vm/button-test.ps1` presses the virtual power button of a VirtualBox VM once for each setting, in throwaway clones, and shows what was logged. Hibernate currently always fails there: the VM powers off before the log can be read. Fast startup is turned off in the clones because the VM does not resume from it.
+
+If Hyper-V is active on the host, give the VM one CPU. Windows setup froze with four.
 
 ## Build
 
